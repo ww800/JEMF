@@ -1,9 +1,23 @@
+# 核心测试与覆盖率
 pytest>=7.0.0
 coverage>=7.0.0
+pytest-cov>=4.0.0
+
+# AST 变异测试与代码处理
 astunparse>=1.6.3
+
+# 本地大模型调用
 ollama>=0.1.0
+
+# 后端 API 与前端演示
 fastapi>=0.100.0
 uvicorn>=0.20.0
 streamlit>=1.30.0
+
+# 配置管理与数据验证
+pydantic>=2.0.0
+python-dotenv>=1.0.0
+
+# 算法与数据处理
 scipy>=1.10.0
 pandas>=2.0.0

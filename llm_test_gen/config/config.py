@@ -6,4 +6,289 @@
 - 迭代控制参数（最大迭代轮数、收敛阈值）
 - 过滤规则开关与阈值
 - 文件路径配置（输入源、输出目录）
+
+使用 pydantic 进行数据验证，通过 python-dotenv 从 .env 文件加载环境变量。
+
+.env 示例文件内容（放在项目根目录 llm_test_gen/ 下）：
+-----------------------------------------
+# 模型配置
+LLM_BASE_URL=http://localhost:11434/v1
+LLM_API_KEY=ollama
+LLM_MODEL_NAME=qwen2.5-coder:3b
+LLM_TEMPERATURE=0.1
+LLM_MAX_TOKENS=2048
+LLM_TIMEOUT=60
+
+# 迭代控制
+ITER_MAX_EXEC_ROUNDS=5
+ITER_MAX_MUTATION_ROUNDS=3
+ITER_COVERAGE_THRESHOLD=0.9
+ITER_KILL_RATE_THRESHOLD=0.8
+ITER_CONSECUTIVE_NO_IMPROVE_LIMIT=2
+
+# 过滤配置
+FILTER_ENABLE_HALLUCINATION=true
+FILTER_REDUNDANCY_THRESHOLD=0.8
+FILTER_ASSERTION_VALIDITY_CHECK=true
+-----------------------------------------
 """
+
+from functools import lru_cache
+from pathlib import Path
+from typing import List
+
+from dotenv import load_dotenv
+from pydantic import BaseModel, Field
+
+from config.constants import (
+    PROJECT_ROOT,
+    EXPERIMENTS_DIR,
+    REPORTS_DIR,
+    LOGS_DIR,
+    MAX_EXEC_ROUNDS,
+    MAX_MUTATION_ROUNDS,
+    CONSECUTIVE_NO_IMPROVE,
+    HallucinationRule,
+)
+
+# 从 .env 文件加载环境变量（项目根目录下）
+load_dotenv(PROJECT_ROOT / ".env")
+
+
+# ============================================================
+# 1. 模型配置
+# ============================================================
+class ModelConfig(BaseModel):
+    """LLM 模型配置"""
+
+    base_url: str = Field(
+        default="http://localhost:11434/v1",
+        description="模型 API 基础地址（Ollama / OpenAI 兼容端点）",
+    )
+    api_key: str = Field(
+        default="ollama",
+        description="API 密钥（Ollama 本地默认为 'ollama'）",
+    )
+    model_name: str = Field(
+        default="qwen2.5-coder:3b",
+        description="模型名称",
+    )
+    temperature: float = Field(
+        default=0.1,
+        ge=0.0,
+        le=2.0,
+        description="生成温度，越低输出越确定",
+    )
+    max_tokens: int = Field(
+        default=2048,
+        gt=0,
+        description="单次生成最大 token 数",
+    )
+    timeout: int = Field(
+        default=60,
+        gt=0,
+        description="请求超时时间（秒）",
+    )
+
+
+# ============================================================
+# 2. 迭代控制配置
+# ============================================================
+class IterationConfig(BaseModel):
+    """迭代控制参数"""
+
+    max_exec_rounds: int = Field(
+        default=MAX_EXEC_ROUNDS,
+        gt=0,
+        description="执行反馈最大轮次",
+    )
+    max_mutation_rounds: int = Field(
+        default=MAX_MUTATION_ROUNDS,
+        gt=0,
+        description="变异反馈最大轮次",
+    )
+    coverage_threshold: float = Field(
+        default=0.9,
+        ge=0.0,
+        le=1.0,
+        description="覆盖率达标阈值，达到后可提前终止",
+    )
+    kill_rate_threshold: float = Field(
+        default=0.8,
+        ge=0.0,
+        le=1.0,
+        description="变异杀死率达标阈值",
+    )
+    consecutive_no_improve_limit: int = Field(
+        default=CONSECUTIVE_NO_IMPROVE,
+        gt=0,
+        description="连续无提升终止轮次",
+    )
+
+
+# ============================================================
+# 3. 幻觉过滤配置
+# ============================================================
+class FilterConfig(BaseModel):
+    """过滤规则配置"""
+
+    enable_hallucination_filter: bool = Field(
+        default=True,
+        description="是否启用幻觉过滤",
+    )
+    hallucination_rules_enabled: List[HallucinationRule] = Field(
+        default_factory=lambda: list(HallucinationRule),
+        description="启用的幻觉过滤规则列表（默认全部 6 条）",
+    )
+    redundancy_similarity_threshold: float = Field(
+        default=0.8,
+        ge=0.0,
+        le=1.0,
+        description="冗余相似度阈值，超过此值判定为重复用例",
+    )
+    assertion_validity_check: bool = Field(
+        default=True,
+        description="是否执行断言有效性检查",
+    )
+
+
+# ============================================================
+# 4. 路径配置
+# ============================================================
+class PathConfig(BaseModel):
+    """文件路径配置"""
+
+    project_root: Path = Field(
+        default=PROJECT_ROOT,
+        description="项目根目录（自动检测）",
+    )
+    experiments_dir: Path = Field(
+        default=EXPERIMENTS_DIR,
+        description="实验原始数据输出目录",
+    )
+    reports_dir: Path = Field(
+        default=REPORTS_DIR,
+        description="评估报告输出目录",
+    )
+    logs_dir: Path = Field(
+        default=LOGS_DIR,
+        description="运行日志输出目录",
+    )
+
+
+# ============================================================
+# 5. 全局 Settings 组合
+# ============================================================
+class Settings(BaseModel):
+    """全局配置组合"""
+
+    model: ModelConfig = Field(default_factory=ModelConfig)
+    iteration: IterationConfig = Field(default_factory=IterationConfig)
+    filter: FilterConfig = Field(default_factory=FilterConfig)
+    path: PathConfig = Field(default_factory=PathConfig)
+
+
+# ============================================================
+# 6. 单例获取函数（@lru_cache 缓存，全局只初始化一次）
+# ============================================================
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """
+    获取全局配置单例。
+    首次调用时从环境变量 / .env 文件加载，后续调用直接返回缓存。
+    """
+    return Settings(
+        model=ModelConfig(
+            base_url=_env_str("LLM_BASE_URL", "http://localhost:11434/v1"),
+            api_key=_env_str("LLM_API_KEY", "ollama"),
+            model_name=_env_str("LLM_MODEL_NAME", "qwen2.5-coder:3b"),
+            temperature=_env_float("LLM_TEMPERATURE", 0.1),
+            max_tokens=_env_int("LLM_MAX_TOKENS", 2048),
+            timeout=_env_int("LLM_TIMEOUT", 60),
+        ),
+        iteration=IterationConfig(
+            max_exec_rounds=_env_int("ITER_MAX_EXEC_ROUNDS", MAX_EXEC_ROUNDS),
+            max_mutation_rounds=_env_int("ITER_MAX_MUTATION_ROUNDS", MAX_MUTATION_ROUNDS),
+            coverage_threshold=_env_float("ITER_COVERAGE_THRESHOLD", 0.9),
+            kill_rate_threshold=_env_float("ITER_KILL_RATE_THRESHOLD", 0.8),
+            consecutive_no_improve_limit=_env_int("ITER_CONSECUTIVE_NO_IMPROVE_LIMIT", CONSECUTIVE_NO_IMPROVE),
+        ),
+        filter=FilterConfig(
+            enable_hallucination_filter=_env_bool("FILTER_ENABLE_HALLUCINATION", True),
+            redundancy_similarity_threshold=_env_float("FILTER_REDUNDANCY_THRESHOLD", 0.8),
+            assertion_validity_check=_env_bool("FILTER_ASSERTION_VALIDITY_CHECK", True),
+        ),
+    )
+
+
+# ============================================================
+# 辅助函数：从环境变量读取值并做类型转换
+# ============================================================
+def _env_str(key: str, default: str) -> str:
+    """读取字符串环境变量"""
+    import os
+    val = os.environ.get(key)
+    return val if val is not None else default
+
+
+def _env_int(key: str, default: int) -> int:
+    """读取整数环境变量"""
+    import os
+    val = os.environ.get(key)
+    return int(val) if val is not None else default
+
+
+def _env_float(key: str, default: float) -> float:
+    """读取浮点数环境变量"""
+    import os
+    val = os.environ.get(key)
+    return float(val) if val is not None else default
+
+
+def _env_bool(key: str, default: bool) -> bool:
+    """读取布尔环境变量（true/false/1/0）"""
+    import os
+    val = os.environ.get(key)
+    if val is None:
+        return default
+    return val.lower() in ("true", "1", "yes", "on")
+
+
+# ============================================================
+# 7. 调试函数：打印当前配置
+# ============================================================
+def print_config() -> None:
+    """打印当前配置信息，用于调试"""
+    settings = get_settings()
+    print("=" * 60)
+    print("  LLM Unit Test Generator — 配置信息")
+    print("=" * 60)
+
+    print("\n[模型配置]")
+    print(f"  base_url:              {settings.model.base_url}")
+    print(f"  api_key:               {'***' + settings.model.api_key[-3:] if len(settings.model.api_key) > 3 else '***'}")
+    print(f"  model_name:            {settings.model.model_name}")
+    print(f"  temperature:           {settings.model.temperature}")
+    print(f"  max_tokens:            {settings.model.max_tokens}")
+    print(f"  timeout:               {settings.model.timeout}s")
+
+    print("\n[迭代控制]")
+    print(f"  max_exec_rounds:       {settings.iteration.max_exec_rounds}")
+    print(f"  max_mutation_rounds:  {settings.iteration.max_mutation_rounds}")
+    print(f"  coverage_threshold:    {settings.iteration.coverage_threshold}")
+    print(f"  kill_rate_threshold:   {settings.iteration.kill_rate_threshold}")
+    print(f"  no_improve_limit:      {settings.iteration.consecutive_no_improve_limit}")
+
+    print("\n[过滤配置]")
+    print(f"  hallucination_filter:  {settings.filter.enable_hallucination_filter}")
+    print(f"  rules_enabled:         {[r.value for r in settings.filter.hallucination_rules_enabled]}")
+    print(f"  redundancy_threshold:  {settings.filter.redundancy_similarity_threshold}")
+    print(f"  assertion_check:       {settings.filter.assertion_validity_check}")
+
+    print("\n[路径配置]")
+    print(f"  project_root:          {settings.path.project_root}")
+    print(f"  experiments_dir:       {settings.path.experiments_dir}")
+    print(f"  reports_dir:           {settings.path.reports_dir}")
+    print(f"  logs_dir:              {settings.path.logs_dir}")
+
+    print("\n" + "=" * 60)
