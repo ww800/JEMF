@@ -1,0 +1,27 @@
+"""
+能力模块层
+=====================================
+提供测试生成闭环所需的原子能力：
+- llm_client:       模型接入抽象层（OpenAI 兼容，适配 Ollama / 商用 API）
+- prompt_builder:   初始提示词构造
+- feedback_builder: 执行反馈/修复提示词构造
+
+其余模块（code_parser / executor / mutator / hallucination_filter /
+selector）为后续阶段预留，待实现后在此统一暴露。
+"""
+
+from .llm_client import (
+    BaseLLMClient,
+    OpenAICompatibleClient,
+    get_llm_client,
+)
+from .prompt_builder import PromptBuilder
+from .feedback_builder import FeedbackBuilder
+
+__all__ = [
+    "BaseLLMClient",
+    "OpenAICompatibleClient",
+    "get_llm_client",
+    "PromptBuilder",
+    "FeedbackBuilder",
+]

@@ -8,6 +8,8 @@ astunparse>=1.6.3
 
 # 本地大模型调用
 ollama>=0.1.0
+# OpenAI 兼容 SDK（Ollama / DeepSeek 等均通过此 SDK 接入）
+openai>=1.0.0
 
 # 后端 API 与前端演示
 fastapi>=0.100.0

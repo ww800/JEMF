@@ -15,3 +15,20 @@ __pycache__/
 outputs/logs/
 outputs/experiments/
 outputs/reports/
+
+# 忽略运行时临时输出（test_temp_*.py 等），保留包结构 __init__.py
+llm_test_gen/outputs/*
+!llm_test_gen/outputs/**/__init__.py
+
+# 忽略环境变量与密钥
+.env
+.env.*
+
+# 忽略编译后的字节码
+*.pyc
+
+# 忽略打包与构建产物
+*.egg-info/
+dist/
+build/
+
