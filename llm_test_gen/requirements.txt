@@ -1,0 +1,9 @@
+pytest>=7.0.0
+coverage>=7.0.0
+astunparse>=1.6.3
+ollama>=0.1.0
+fastapi>=0.100.0
+uvicorn>=0.20.0
+streamlit>=1.30.0
+scipy>=1.10.0
+pandas>=2.0.0
