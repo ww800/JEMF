@@ -21,9 +21,120 @@
 """
 
 import json
+from enum import Enum
 from typing import Optional
 
 from config.config import get_settings
+from config.template_config import get_template_config
+from models.result import MutationInfo
+
+
+# ============================================================
+# 结构化错误码（步骤12扩展，对应变更13错误码映射表）
+# ============================================================
+class ErrorCode(str, Enum):
+    """
+    结构化错误码，供步骤15的 If-Else 启发式路由（变更3）直接消费。
+
+    编码规则：
+    - E0xx：语法与结构类错误
+    - E1xx：断言与逻辑类错误
+    - E2xx：运行时异常类错误
+    - E3xx：超时与资源类错误
+    - W0xx：覆盖率类警告
+    - E999：未分类错误
+    """
+
+    # 语法与结构类
+    SYNTAX_ERROR = "E001"           # 语法错误
+    INDENTATION_ERROR = "E002"      # 缩进错误
+    NAME_ERROR = "E003"             # 未定义名称
+    IMPORT_ERROR = "E004"           # 导入错误
+
+    # 断言与逻辑类
+    ASSERTION_ERROR = "E101"        # 断言失败（测试逻辑问题）
+    TYPE_ERROR = "E102"             # 类型错误
+    VALUE_ERROR = "E103"            # 值错误
+    ATTRIBUTE_ERROR = "E104"        # 属性不存在
+
+    # 运行时异常类
+    ZERO_DIVISION = "E201"          # 除零错误
+    INDEX_ERROR = "E202"            # 索引越界
+    KEY_ERROR = "E203"              # 键不存在
+    FILE_NOT_FOUND = "E204"         # 文件不存在
+
+    # 超时与资源类
+    TIMEOUT_ERROR = "E301"          # 执行超时
+    MEMORY_ERROR = "E302"           # 内存不足
+
+    # 覆盖率类
+    COVERAGE_INSUFFICIENT = "W001"  # 覆盖率不足
+    BRANCH_MISSED = "W002"          # 分支未覆盖
+    LINE_MISSED = "W003"            # 行未覆盖
+
+    # 其他
+    UNKNOWN_ERROR = "E999"          # 未分类错误
+
+
+def map_error_to_code(error_type: str, error_message: str = "") -> ErrorCode:
+    """
+    将 pytest 返回的 error_type / error_message 映射为结构化错误码。
+
+    该映射是变更3（If-Else 启发式路由）的决策依据：
+    步骤15的调度器根据返回的 ErrorCode 决定走"重新生成"还是"定向修复"通道。
+
+    参数:
+        error_type: pytest 解析出的错误类型名（如 "AssertionError"）
+        error_message: 错误详情文本（用于覆盖率等关键词兜底判断）
+
+    返回:
+        对应的 ErrorCode 枚举值
+    """
+    # 步骤14参数化：自定义映射覆盖优先（变更13扩展点）
+    overrides = get_template_config().error_code_overrides
+    if error_type in overrides:
+        return ErrorCode(overrides[error_type])
+
+    # error_type 精确映射表
+    type_mapping: dict[str, ErrorCode] = {
+        # 语法与结构类
+        "SyntaxError": ErrorCode.SYNTAX_ERROR,
+        "IndentationError": ErrorCode.INDENTATION_ERROR,
+        "TabError": ErrorCode.INDENTATION_ERROR,
+        "NameError": ErrorCode.NAME_ERROR,
+        "UnboundLocalError": ErrorCode.NAME_ERROR,
+        "ImportError": ErrorCode.IMPORT_ERROR,
+        "ModuleNotFoundError": ErrorCode.IMPORT_ERROR,
+        # 断言与逻辑类
+        "AssertionError": ErrorCode.ASSERTION_ERROR,
+        "Failed": ErrorCode.ASSERTION_ERROR,  # pytest.fail() 触发
+        "TypeError": ErrorCode.TYPE_ERROR,
+        "ValueError": ErrorCode.VALUE_ERROR,
+        "AttributeError": ErrorCode.ATTRIBUTE_ERROR,
+        # 运行时异常类
+        "ZeroDivisionError": ErrorCode.ZERO_DIVISION,
+        "IndexError": ErrorCode.INDEX_ERROR,
+        "KeyError": ErrorCode.KEY_ERROR,
+        "FileNotFoundError": ErrorCode.FILE_NOT_FOUND,
+        # 超时与资源类
+        "TimeoutError": ErrorCode.TIMEOUT_ERROR,
+        "MemoryError": ErrorCode.MEMORY_ERROR,
+        "RecursionError": ErrorCode.MEMORY_ERROR,
+    }
+
+    if error_type in type_mapping:
+        return type_mapping[error_type]
+
+    # 关键词兜底：覆盖率相关
+    combined = f"{error_type} {error_message}".lower()
+    if "coverage" in combined or "cov" in combined:
+        return ErrorCode.COVERAGE_INSUFFICIENT
+    if "timeout" in combined or "超时" in combined:
+        return ErrorCode.TIMEOUT_ERROR
+    if "syntax" in combined or "语法" in combined:
+        return ErrorCode.SYNTAX_ERROR
+
+    return ErrorCode.UNKNOWN_ERROR
 
 
 # ============================================================
@@ -251,6 +362,338 @@ class FeedbackBuilder:
             完整的修复提示词字符串
         """
         return self.build_repair_prompt(target_code, failed_test_code, error_log)
+
+    # --------------------------------------------------------
+    # 步骤12扩展：运行失败修复模板（含行号锚定 + 错误码标注）
+    # --------------------------------------------------------
+    FIX_ROLE_PROMPT: str = (
+        "你是一个 Python 单元测试修复专家。"
+        "当前生成的测试代码执行失败，请根据下方错误信息修复测试代码。"
+    )
+
+    FIX_OUTPUT_CONSTRAINT: str = (
+        "要求：\n"
+        "1. 只输出修复后的完整测试代码，不要包含解释性文字\n"
+        "2. 保持原有测试结构不变，只修改导致失败的部分\n"
+        "3. 不要引入被测代码之外的额外依赖\n"
+        "4. 修复后的代码必须能通过 pytest 执行"
+    )
+
+    def build_fix_prompt(
+        self,
+        test_code: str,
+        error_info: dict,
+        target_code: str | None = None,
+        round_num: int = 1,
+        max_rounds: int | None = None,
+    ) -> str:
+        """
+        构建运行失败修复提示词（步骤12模板，步骤14参数化）。
+
+        三层结构：角色设定 → 输出约束 → 错误详情+上下文。
+        角色话术与约束列表从 template_config 读取，
+        错误详情中嵌入结构化错误码（ErrorCode）与行号锚定。
+
+        参数:
+            test_code: 当前执行失败的测试代码
+            error_info: 错误信息字典，结构：
+                {
+                    "error_type": str,         # 如 "AssertionError"
+                    "error_message": str,      # 如 "assert 2.0 == 4"
+                    "line": int | None,        # 失败行号
+                    "traceback_snippet": str,  # traceback 摘要
+                    "test_name": str           # 失败的测试名
+                }
+            target_code: 被测源代码（可选，提供则嵌入上下文）
+            round_num: 当前修复轮次
+            max_rounds: 最大修复轮次（None 时取 template_config.fix_max_rounds）
+
+        返回:
+            格式化后的修复提示词字符串
+        """
+        tc = get_template_config()
+        if max_rounds is None:
+            max_rounds = tc.fix_max_rounds
+
+        error_type: str = error_info.get("error_type", "UnknownError")
+        error_message: str = error_info.get("error_message", "")
+        line: int | None = error_info.get("line")
+        traceback_snippet: str = error_info.get("traceback_snippet", "")
+
+        # 错误码映射（变更3路由依据，嵌入提示词帮助 LLM 理解错误类别）
+        error_code = map_error_to_code(error_type, error_message)
+
+        # 错误位置行号锚定话术
+        line_text = f"第 {line} 行" if line is not None else "位置未知"
+
+        # 第三层：错误详情 + 上下文（动态填充）
+        detail_parts: list[str] = [f"第 {round_num}/{max_rounds} 轮修复", ""]
+
+        if target_code:
+            detail_parts.append(f"被测代码：\n```python\n{target_code}\n```\n")
+
+        detail_parts.append(f"当前测试代码：\n```python\n{test_code}\n```\n")
+
+        detail_parts.append(
+            "错误信息：\n"
+            f"- 错误类型：{error_type}（错误码：{error_code.value}）\n"
+            f"- 错误位置：{line_text}\n"
+            f"- 错误消息：{error_message}\n"
+            f"- Traceback：\n{traceback_snippet or '（无 traceback 信息）'}\n\n"
+            "请根据以上信息修复测试代码。"
+        )
+
+        sections: list[str] = [
+            tc.role_fix,
+            self._format_constraints(tc.fix_output_constraints),
+            "\n".join(detail_parts),
+        ]
+        return "\n\n".join(sections)
+
+    @staticmethod
+    def _format_constraints(constraints: list[str]) -> str:
+        """将约束列表格式化为"要求：\n1. ...\n2. ..."形式的文本"""
+        numbered = "\n".join(f"{i}. {c}" for i, c in enumerate(constraints, 1))
+        return f"要求：\n{numbered}"
+
+    # --------------------------------------------------------
+    # 步骤12扩展：覆盖率不足补充模板
+    # --------------------------------------------------------
+    COVERAGE_ROLE_PROMPT: str = (
+        "你是一个 Python 单元测试增强专家。"
+        "当前测试代码的覆盖率未达到目标，请补充测试用例以覆盖未覆盖的代码路径。"
+    )
+
+    COVERAGE_OUTPUT_CONSTRAINT: str = (
+        "要求：\n"
+        "1. 只输出新增的测试函数代码，不要重复已有测试\n"
+        "2. 每个未覆盖的分支至少生成一个测试用例\n"
+        "3. 新增测试必须能通过 pytest 执行\n"
+        "4. 不要引入额外依赖"
+    )
+
+    def build_coverage_prompt(
+        self,
+        test_code: str,
+        target_code: str,
+        uncovered_lines: list[int],
+        uncovered_branches: list[dict] | None = None,
+        current_coverage: float = 0.0,
+        target_coverage: float | None = None,
+    ) -> str:
+        """
+        构建覆盖率不足时的补充测试提示词（步骤12模板，步骤14参数化）。
+
+        三层结构：角色设定 → 输出约束 → 覆盖率详情+上下文。
+        角色话术与约束列表从 template_config 读取。
+
+        参数:
+            test_code: 已有的测试代码
+            target_code: 被测源代码
+            uncovered_lines: 未覆盖的行号列表
+            uncovered_branches: 未覆盖的分支列表，
+                每个元素含 {"line": int, "branch_type": str, "condition": str}
+            current_coverage: 当前覆盖率（0~1）
+            target_coverage: 目标覆盖率（None 时取 template_config.coverage_target_default）
+
+        返回:
+            格式化后的补充测试提示词字符串
+
+        异常:
+            RuntimeError: 配置开关 enable_coverage_prompt 关闭时抛出
+        """
+        tc = get_template_config()
+        if not tc.enable_coverage_prompt:
+            raise RuntimeError("覆盖率补充模板已禁用")
+        if target_coverage is None:
+            target_coverage = tc.coverage_target_default
+
+        # 未覆盖分支格式化
+        if uncovered_branches:
+            branch_lines = [
+                f"  - 行 {b.get('line', '?')}: {b.get('branch_type', '?')}"
+                + (f"（条件：{b.get('condition')}）" if b.get("condition") else "")
+                for b in uncovered_branches
+            ]
+            branches_text = "\n".join(branch_lines)
+        else:
+            branches_text = "无"
+
+        # 第三层：覆盖率详情 + 上下文（动态填充）
+        detail_section: str = (
+            f"当前覆盖率：{current_coverage:.1%}（目标：{target_coverage:.1%}）\n\n"
+            f"被测代码：\n```python\n{target_code}\n```\n\n"
+            f"已有测试代码：\n```python\n{test_code}\n```\n\n"
+            f"未覆盖行号：{uncovered_lines}\n"
+            f"未覆盖分支：\n{branches_text}\n\n"
+            "请生成补充测试用例，优先覆盖上述未覆盖的行和分支。"
+        )
+
+        sections: list[str] = [
+            tc.role_coverage,
+            self._format_constraints(tc.coverage_output_constraints),
+            detail_section,
+        ]
+        return "\n\n".join(sections)
+
+    # --------------------------------------------------------
+    # 步骤13扩展：变异反馈模板（对应变更10缺陷注入口径）
+    # --------------------------------------------------------
+    MUTATION_ROLE_PROMPT: str = (
+        "你是一个 Python 单元测试增强专家，专精于变异测试。"
+        "当前测试用例未能杀死一个变异体（即变异后的代码仍能通过测试），"
+        "请分析变异体的语义差异并生成新的测试用例来杀死它。"
+    )
+
+    MUTATION_OUTPUT_CONSTRAINT: str = (
+        "要求：\n"
+        "1. 只输出新增的测试函数代码，不要修改已有测试\n"
+        "2. 新测试必须能区分原始代码和变异代码的执行结果（即杀死变异体）\n"
+        "3. 针对变异位置的逻辑分支设计断言\n"
+        "4. 不要引入额外依赖\n"
+        "5. 如果变异体是等价变异体（语义不变），输出 \"# EQUIVALENT_MUTANT\" 并说明原因"
+    )
+
+    def build_mutation_prompt(
+        self,
+        test_code: str,
+        target_code: str,
+        mutation_info: MutationInfo,
+        round_num: int = 1,
+        max_rounds: int | None = None,
+        existing_killed: int = 0,
+        total_mutants: int = 0,
+    ) -> str:
+        """
+        构建变异反馈提示词（步骤13模板，步骤14参数化）。
+
+        当变异体未被测试用例杀死（kill_status == "alive"）时调用，
+        通过三层结构（角色/约束/变异详情）引导 LLM 定向补强断言。
+        角色话术与约束列表从 template_config 读取。
+
+        参数:
+            test_code: 当前测试代码
+            target_code: 被测源代码
+            mutation_info: 存活变异体信息（MutationInfo 模型）
+            round_num: 当前变异反馈轮次
+            max_rounds: 最大变异反馈轮次（None 时取 template_config.mutation_max_rounds）
+            existing_killed: 已杀死的变异体数量（用于展示进度）
+            total_mutants: 变异体总数
+
+        返回:
+            格式化后的变异反馈提示词字符串
+
+        异常:
+            RuntimeError: 配置开关 enable_mutation_feedback 关闭时抛出
+        """
+        tc = get_template_config()
+        if not tc.enable_mutation_feedback:
+            raise RuntimeError("变异反馈模板已禁用")
+        if max_rounds is None:
+            max_rounds = tc.mutation_max_rounds
+
+        # 第三层：变异详情 + 上下文（动态填充）
+        detail_section: str = (
+            f"第 {round_num}/{max_rounds} 轮变异反馈\n\n"
+            "变异体信息：\n"
+            f"- 变异体ID：{mutation_info.mutant_id}\n"
+            f"- 变异算子：{mutation_info.operator}\n"
+            f"- 位置：{mutation_info.location}\n"
+            f"- 原始代码：{mutation_info.original_code}\n"
+            f"- 变异代码：{mutation_info.mutated_code}\n"
+            f"- 等价变异体：{'是' if mutation_info.is_equivalent else '否'}\n\n"
+            f"被测代码：\n```python\n{target_code}\n```\n\n"
+            f"当前测试代码：\n```python\n{test_code}\n```\n\n"
+            f"变异测试进度：{existing_killed}/{total_mutants} 已杀死\n\n"
+            "请生成能杀死该变异体的测试用例。"
+        )
+
+        sections: list[str] = [
+            tc.role_mutation,
+            self._format_constraints(tc.mutation_output_constraints),
+            detail_section,
+        ]
+        return "\n\n".join(sections)
+
+    def build_batch_mutation_prompt(
+        self,
+        test_code: str,
+        target_code: str,
+        alive_mutants: list[MutationInfo],
+        round_num: int = 1,
+        max_rounds: int | None = None,
+    ) -> str:
+        """
+        批量变异反馈（步骤13模板，步骤14参数化）。
+
+        当多个变异体同时存活时，一次性列出全部存活变异体信息，
+        要求 LLM 生成能覆盖多个变异体的综合测试用例，
+        减少逐变异体往返的调用成本。
+
+        参数:
+            test_code: 当前测试代码
+            target_code: 被测源代码
+            alive_mutants: 存活变异体列表（MutationInfo 模型列表）
+            round_num: 当前变异反馈轮次
+            max_rounds: 最大变异反馈轮次（None 时取 template_config.mutation_max_rounds）
+
+        返回:
+            格式化后的批量变异反馈提示词字符串
+
+        异常:
+            RuntimeError: 配置开关 enable_mutation_feedback 或
+                enable_batch_mutation 关闭时抛出
+        """
+        tc = get_template_config()
+        if not tc.enable_mutation_feedback:
+            raise RuntimeError("变异反馈模板已禁用")
+        if not tc.enable_batch_mutation:
+            raise RuntimeError("批量变异反馈已禁用")
+        if max_rounds is None:
+            max_rounds = tc.mutation_max_rounds
+        # 存活变异体明细格式化
+        mutant_lines: list[str] = []
+        for m in alive_mutants:
+            mutant_lines.append(
+                f"  - {m.mutant_id} [{m.operator}] {m.location}\n"
+                f"    原始：{m.original_code}\n"
+                f"    变异：{m.mutated_code}"
+                + ("（等价变异体）" if m.is_equivalent else "")
+            )
+        mutants_detail = "\n".join(mutant_lines) if mutant_lines else "  （无存活变异体）"
+
+        # 第三层：批量变异详情 + 上下文（动态填充）
+        detail_section: str = (
+            f"第 {round_num}/{max_rounds} 轮变异反馈\n\n"
+            f"存活变异体列表（共 {len(alive_mutants)} 个）：\n{mutants_detail}\n\n"
+            f"被测代码：\n```python\n{target_code}\n```\n\n"
+            f"当前测试代码：\n```python\n{test_code}\n```\n\n"
+            "请生成测试用例，优先杀死语义差异最大的变异体。每个变异体至少对应一个断言。"
+        )
+
+        sections: list[str] = [
+            tc.role_mutation,
+            self._format_constraints(tc.mutation_output_constraints),
+            detail_section,
+        ]
+        return "\n\n".join(sections)
+
+    @staticmethod
+    def mark_equivalent_mutant(mutant_id: str, reason: str) -> str:
+        """
+        生成等价变异体标记文本（变更10口径）。
+
+        等价变异体（语义不变的变异）在反馈阶段即标记，
+        供步骤20（变异反馈生成器）消费，避免后续联合筛选误判。
+
+        参数:
+            mutant_id: 变异体唯一标识
+            reason: 判定为等价变异体的原因
+
+        返回:
+            标准格式的标记字符串
+        """
+        return f"# EQUIVALENT_MUTANT: {mutant_id}\n# Reason: {reason}"
 
     @property
     def model_name(self) -> str:

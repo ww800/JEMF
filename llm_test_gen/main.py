@@ -47,16 +47,20 @@ MAX_REPAIR_ROUNDS = 3
 # ============================================================
 # 辅助函数：从 LLM 输出中提取 Python 代码
 # ============================================================
-def extract_code(llm_output: str) -> str:
+def extract_code(llm_output: str | object) -> str:
     """
     从 LLM 输出中提取 ```python ... ``` 代码块内容。
     如果没有代码块标记，则返回原始文本（清理首尾空白）。
+
+    参数 llm_output 可以是 str 或 LLMResponse（自动 str() 转换），
+    兼容 llm_client 升级后的新返回类型。
     """
+    text = str(llm_output)
     pattern = r"```python\s*\n(.*?)```"
-    matches = re.findall(pattern, llm_output, re.DOTALL)
+    matches = re.findall(pattern, text, re.DOTALL)
     if matches:
         return matches[0].strip()
-    return llm_output.strip()
+    return text.strip()
 
 
 # ============================================================

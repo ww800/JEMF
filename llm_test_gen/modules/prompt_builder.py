@@ -16,6 +16,8 @@
 """
 
 from config.config import get_settings
+from config.constants import TEST_FILE_PATTERN, TEST_FUNC_PATTERN
+from config.template_config import get_template_config
 
 
 # ============================================================
@@ -72,14 +74,29 @@ class PromptBuilder:
 
     # --------------------------------------------------------
     # 各层文本构建方法（独立定义，方便子类重写）
+    # 步骤14参数化：话术从 template_config 读取，类属性作为兜底默认值
     # --------------------------------------------------------
     def build_role_section(self) -> str:
         """构建第一层：角色设定文本。子类可重写以自定义角色。"""
-        return self.ROLE_PROMPT
+        return get_template_config().role_initial
 
     def build_constraint_section(self) -> str:
-        """构建第二层：输出约束文本。子类可重写以自定义约束。"""
-        return self.OUTPUT_CONSTRAINT
+        """
+        构建第二层：输出约束文本（步骤14参数化）。
+
+        通用约束话术（只输出代码/无额外依赖/必须通过pytest）从
+        template_config 读取；命名规范引用 constants 中的命名常量，
+        避免多处硬编码漂移。
+        """
+        tc = get_template_config()
+        return (
+            "输出要求：\n"
+            f"1. 仅输出 ```python 包裹的完整可运行代码，{tc.constraint_code_only}。\n"
+            f"2. 测试文件和测试函数遵循 pytest 命名规范："
+            f"文件名匹配 {TEST_FILE_PATTERN}，函数名匹配 {TEST_FUNC_PATTERN}。\n"
+            f"3. {tc.constraint_no_extra_deps}，仅使用 Python 标准库和 pytest。\n"
+            f"4. 每个测试用例使用清晰的 assert 断言；{tc.constraint_pass_pytest}。"
+        )
 
     def build_coverage_section(self) -> str:
         """构建第三层：覆盖要求文本。子类可重写以自定义覆盖策略。"""

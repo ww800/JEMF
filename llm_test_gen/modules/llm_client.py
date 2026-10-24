@@ -14,12 +14,54 @@
 
 import time
 from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
 from typing import Iterator, Optional
 
 from openai import OpenAI, APIConnectionError, APITimeoutError, RateLimitError
 
 from config.config import get_settings
 from config.constants import SYSTEM_NAME, SYSTEM_VERSION
+
+
+# ============================================================
+# 0. 返回值封装：LLMResponse（含 token 消耗统计）
+# ============================================================
+@dataclass
+class TokenUsage:
+    """Token 消耗量统计"""
+    prompt_tokens: int = 0       # 输入 token（提示词）
+    completion_tokens: int = 0   # 输出 token（生成内容）
+    total_tokens: int = 0        # 总 token
+
+    def __str__(self) -> str:
+        return (
+            f"prompt={self.prompt_tokens}, completion={self.completion_tokens}, "
+            f"total={self.total_tokens}"
+        )
+
+
+@dataclass
+class LLMResponse:
+    """
+    LLM 调用统一返回值。
+
+    包含生成的文本内容和 token 消耗统计。
+    实现 __str__ 使本对象可直接当字符串使用（向后兼容），
+    新代码可通过 .text 或 .token_usage 显式访问。
+    """
+
+    text: str = ""                        # 生成的文本
+    token_usage: TokenUsage = field(default_factory=TokenUsage)  # token 消耗
+
+    def __str__(self) -> str:
+        """返回生成的文本，使本对象可直接当 str 使用"""
+        return self.text
+
+    def __len__(self) -> int:
+        return len(self.text)
+
+    def __bool__(self) -> bool:
+        return bool(self.text.strip())
 
 
 # ============================================================
@@ -38,7 +80,7 @@ class BaseLLMClient(ABC):
         system_prompt: Optional[str] = None,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
-    ) -> str:
+    ) -> LLMResponse:
         """
         同步生成文本。
 
@@ -49,7 +91,8 @@ class BaseLLMClient(ABC):
             max_tokens: 最大 token 数（可选，覆盖默认配置）
 
         返回:
-            模型生成的文本
+            LLMResponse 对象，包含生成文本 (.text) 和 token 消耗统计 (.token_usage)。
+            实现了 __str__，可直接当字符串使用。
         """
         ...
 
@@ -158,11 +201,12 @@ class OpenAICompatibleClient(BaseLLMClient):
         system_prompt: Optional[str] = None,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
-    ) -> str:
+    ) -> LLMResponse:
         """
-        同步生成文本（含重试与异常处理）。
+        同步生成文本（含重试、异常处理和 token 消耗统计）。
 
         重试策略：指数退避（1s → 2s → 4s），达到 max_retries 后抛出异常。
+        返回 LLMResponse 对象，同时包含生成文本和 token usage。
         """
         messages = self._build_messages(prompt, system_prompt)
         temp = temperature if temperature is not None else self._temperature
@@ -178,7 +222,20 @@ class OpenAICompatibleClient(BaseLLMClient):
                     temperature=temp,
                     max_tokens=tokens,
                 )
-                return resp.choices[0].message.content or ""
+
+                # 提取生成文本
+                text = resp.choices[0].message.content or ""
+
+                # 提取 token 消耗（Ollama 部分兼容端点可能不返回 usage，做保护）
+                usage = TokenUsage()
+                if resp.usage is not None:
+                    usage = TokenUsage(
+                        prompt_tokens=resp.usage.prompt_tokens or 0,
+                        completion_tokens=resp.usage.completion_tokens or 0,
+                        total_tokens=resp.usage.total_tokens or 0,
+                    )
+
+                return LLMResponse(text=text, token_usage=usage)
 
             except APIConnectionError as e:
                 last_exception = e

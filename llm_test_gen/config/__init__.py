@@ -14,6 +14,7 @@ from .config import (
     get_settings,
     print_config,
 )
+from .template_config import TemplateConfig, get_template_config, reload_template_config
 
 __all__ = [
     "ModelConfig",
@@ -21,6 +22,9 @@ __all__ = [
     "FilterConfig",
     "PathConfig",
     "Settings",
+    "TemplateConfig",
     "get_settings",
+    "get_template_config",
     "print_config",
+    "reload_template_config",
 ]

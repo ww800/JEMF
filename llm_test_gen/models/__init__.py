@@ -2,11 +2,11 @@
 数据模型层
 =====================================
 结构化封装跨模块流转的数据对象：
-- context.py: 代码上下文对象（AST、签名、依赖等）
-- result.py:  测试结果与评估报告对象
-
-注意：当前为占位阶段，数据模型类尚未实现，
-故本 __init__ 暂不导出符号；待类定义完成后在此统一暴露。
+- context.py: 代码上下文对象（FunctionContext / BranchInfo / RaiseInfo）
+- result.py:  测试结果与评估报告对象（MutationInfo）
 """
 
-__all__: list[str] = []
+from .context import BranchInfo, FunctionContext, RaiseInfo
+from .result import MutationInfo
+
+__all__ = ["BranchInfo", "FunctionContext", "MutationInfo", "RaiseInfo"]

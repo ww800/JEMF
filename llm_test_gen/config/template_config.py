@@ -1,0 +1,123 @@
+"""
+模板参数化配置（步骤14：模板参数化改造）
+=====================================
+将 prompt_builder / feedback_builder 中所有约束文本、阈值、
+角色话术集中管理，支持：
+
+- 统一修改：改一处配置，所有模板同步生效
+- 功能开关：enable_* 字段支持运行时关闭某类模板
+- 动态调整：reload_template_config() 运行时覆盖参数
+- 错误码覆盖：error_code_overrides 自定义映射（变更13扩展点）
+
+对应变更13的 Token 统计前置准备和步骤25的精确统计。
+"""
+
+from pydantic import BaseModel, Field
+
+
+class TemplateConfig(BaseModel):
+    """模板体系总配置"""
+
+    # ========== 通用约束话术 ==========
+    constraint_code_only: str = Field(
+        default="只输出代码，不要包含解释性文字、markdown代码块标记外的任何文本",
+        description="通用约束：只输出代码",
+    )
+    constraint_no_extra_deps: str = Field(
+        default="不要引入被测代码之外的额外依赖",
+        description="通用约束：不引入额外依赖",
+    )
+    constraint_pass_pytest: str = Field(
+        default="生成的测试代码必须能通过 pytest 执行",
+        description="通用约束：必须通过pytest",
+    )
+
+    # ========== 角色设定话术 ==========
+    role_initial: str = Field(
+        default="你是一个 Python 单元测试生成专家。请根据被测代码生成高质量的 pytest 单元测试。",
+        description="初始生成角色设定",
+    )
+    role_fix: str = Field(
+        default="你是一个 Python 单元测试修复专家。当前生成的测试代码执行失败，请根据下方错误信息修复测试代码。",
+        description="运行失败修复角色设定",
+    )
+    role_coverage: str = Field(
+        default="你是一个 Python 单元测试增强专家。当前测试代码的覆盖率未达到目标，请补充测试用例以覆盖未覆盖的代码路径。",
+        description="覆盖率补充角色设定",
+    )
+    role_mutation: str = Field(
+        default="你是一个 Python 单元测试增强专家，专精于变异测试。当前测试用例未能杀死一个变异体，请分析变异体的语义差异并生成新的测试用例来杀死它。",
+        description="变异反馈角色设定",
+    )
+
+    # ========== 执行反馈模板参数 ==========
+    fix_max_rounds: int = Field(default=3, description="执行反馈最大修复轮次")
+    fix_output_constraints: list[str] = Field(
+        default_factory=lambda: [
+            "只输出修复后的完整测试代码，不要包含解释性文字",
+            "保持原有测试结构不变，只修改导致失败的部分",
+            "不要引入被测代码之外的额外依赖",
+            "修复后的代码必须能通过 pytest 执行",
+        ],
+        description="运行失败修复模板的输出约束列表",
+    )
+
+    # ========== 覆盖率补充模板参数 ==========
+    coverage_target_default: float = Field(default=0.8, description="默认覆盖率目标")
+    coverage_output_constraints: list[str] = Field(
+        default_factory=lambda: [
+            "只输出新增的测试函数代码，不要重复已有测试",
+            "每个未覆盖的分支至少生成一个测试用例",
+            "新增测试必须能通过 pytest 执行",
+            "不要引入额外依赖",
+        ],
+        description="覆盖率补充模板的输出约束列表",
+    )
+
+    # ========== 变异反馈模板参数 ==========
+    mutation_max_rounds: int = Field(default=3, description="变异反馈最大轮次")
+    mutation_output_constraints: list[str] = Field(
+        default_factory=lambda: [
+            "只输出新增的测试函数代码，不要修改已有测试",
+            "新测试必须能区分原始代码和变异代码的执行结果",
+            "针对变异位置的逻辑分支设计断言",
+            "不要引入额外依赖",
+            "如果变异体是等价变异体（语义不变），输出 '# EQUIVALENT_MUTANT' 并说明原因",
+        ],
+        description="变异反馈模板的输出约束列表",
+    )
+
+    # ========== 阈值参数 ==========
+    token_estimate_max: int = Field(default=4000, description="Prompt最大估算Token数")
+    context_truncate_max: int = Field(default=2000, description="上下文截断上限(字符)")
+    complexity_simple_threshold: int = Field(default=3, description="圈复杂度'简单'上限")
+    complexity_medium_threshold: int = Field(default=6, description="圈复杂度'中等'上限(≥7为复杂)")
+
+    # ========== 功能开关 ==========
+    enable_mutation_feedback: bool = Field(default=True, description="是否启用变异反馈模板")
+    enable_coverage_prompt: bool = Field(default=True, description="是否启用覆盖率补充模板")
+    enable_error_code_routing: bool = Field(default=True, description="是否启用结构化错误码(供步骤15路由)")
+    enable_batch_mutation: bool = Field(default=True, description="是否启用批量变异反馈")
+    enable_token_truncation: bool = Field(default=True, description="是否启用Token估算与截断")
+
+    # ========== 错误码映射覆盖(高级) ==========
+    error_code_overrides: dict[str, str] = Field(
+        default_factory=dict,
+        description="错误类型到错误码的自定义映射覆盖，如 {'CustomError': 'E999'}",
+    )
+
+
+# 全局单例
+template_config = TemplateConfig()
+
+
+def get_template_config() -> TemplateConfig:
+    """获取模板配置单例"""
+    return template_config
+
+
+def reload_template_config(**overrides) -> TemplateConfig:
+    """运行时重新加载配置（用于测试或动态调整）"""
+    global template_config
+    template_config = TemplateConfig(**overrides)
+    return template_config

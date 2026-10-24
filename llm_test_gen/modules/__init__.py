@@ -12,7 +12,9 @@ selector）为后续阶段预留，待实现后在此统一暴露。
 
 from .llm_client import (
     BaseLLMClient,
+    LLMResponse,
     OpenAICompatibleClient,
+    TokenUsage,
     get_llm_client,
 )
 from .prompt_builder import PromptBuilder
@@ -20,6 +22,8 @@ from .feedback_builder import FeedbackBuilder
 
 __all__ = [
     "BaseLLMClient",
+    "LLMResponse",
+    "TokenUsage",
     "OpenAICompatibleClient",
     "get_llm_client",
     "PromptBuilder",
