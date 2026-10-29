@@ -1,0 +1,509 @@
+"""
+变异结果解析与测试执行器（步骤19）
+=====================================
+将步骤18 Mutator 生成的变异体逐一注入被测代码，运行 pytest 判断杀死状态，
+更新 MutationInfo.kill_status，计算变异杀死率 (MS)。
+
+核心机制：
+- 注入策略：AST 级注入（parse → 定位节点 → 应用变异 → astunparse），
+  而非字符串行替换，确保语法正确
+- 杀死判定：pytest 返回码 1（有失败）= 杀死，返回码 0（全通过）= 存活
+- MS 计算公式：MS = killed / total × 100%（变更10：不做等价变异体排除）
+- 消融开关：enable_mutation_feedback=False 时直接返回空结果（变更8）
+"""
+
+import ast
+import astunparse
+import copy
+import logging
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+try:
+    import pytest
+except ImportError:  # pragma: no cover
+    pytest = None  # 延迟报错
+
+from config.template_config import get_template_config
+from models.result import MutationInfo, MutationTestSummary
+from modules.mutator import Mutator
+
+logger = logging.getLogger(__name__)
+
+
+class MutationTester:
+    """
+    变异测试执行器：注入变异体 → 运行测试 → 判断杀死状态。
+
+    使用示例：
+
+    ```python
+    from modules.mutator import Mutator
+    from modules.mutation_tester import MutationTester
+
+    # 1. 生成变异体
+    mutator = Mutator()
+    mutants = mutator.generate_mutants(target_code)
+
+    # 2. 执行变异测试
+    tester = MutationTester()
+    summary = tester.run(target_code, test_code, mutants)
+
+    print(f"MS = {summary.mutation_score:.1f}%")
+    print(f"killed={summary.killed_count}, survived={summary.survived_count}, errors={summary.error_count}")
+
+    # 3. 格式化存活变异体供步骤20消费
+    survived = tester.format_for_feedback(summary)
+    ```
+    """
+
+    def __init__(self, enable_mutation: bool | None = None) -> None:
+        """
+        初始化变异测试执行器。
+
+        参数:
+            enable_mutation: True=启用变异测试, False=禁用(变更8消融开关),
+                None=从 template_config.enable_mutation_feedback 读取（默认）
+        """
+        if pytest is None:
+            raise ImportError("pytest 未安装，请运行 `pip install pytest`")
+
+        self.config = get_template_config()
+        if enable_mutation is not None:
+            self._enabled: bool = enable_mutation
+        else:
+            self._enabled = self.config.enable_mutation_feedback
+
+    # --------------------------------------------------------
+    # 主入口
+    # --------------------------------------------------------
+    def run(
+        self,
+        target_code: str,
+        test_code: str,
+        mutants: list[MutationInfo] | None = None,
+    ) -> MutationTestSummary:
+        """
+        核心方法：执行变异测试。
+
+        参数:
+            target_code: 被测函数源码
+            test_code: 测试代码
+            mutants: 步骤18 Mutator 生成的变异体列表。
+                若为 None，内部自动调用 Mutator.generate_mutants() 生成。
+
+        返回:
+            MutationTestSummary：包含每个变异体的 kill_status 更新结果 + 汇总统计
+        """
+        start_time = time.time()
+
+        # === 变更8：消融实验开关关闭时，直接返回空结果 ===
+        if not self._enabled:
+            logger.info("MutationTester: enable_mutation_feedback=False，跳过变异测试（变更8消融开关）")
+            return MutationTestSummary(
+                total_mutants=0,
+                killed_count=0,
+                survived_count=0,
+                error_count=0,
+                mutation_score=0.0,
+                results=[],
+                execution_time_ms=round((time.time() - start_time) * 1000, 2),
+            )
+
+        # === 未传 mutants，内部生成 ===
+        if mutants is None:
+            mutants = Mutator().generate_mutants(target_code)
+
+        if not mutants:
+            return MutationTestSummary(
+                total_mutants=0,
+                killed_count=0,
+                survived_count=0,
+                error_count=0,
+                mutation_score=0.0,
+                results=[],
+                execution_time_ms=round((time.time() - start_time) * 1000, 2),
+            )
+
+        # === 逐变异体测试 ===
+        results: list[MutationInfo] = []
+        killed_count = 0
+        survived_count = 0
+        error_count = 0
+
+        target_code = target_code.strip()
+        test_code = test_code.strip()
+
+        for mutant in mutants:
+            try:
+                is_killed = self._test_single_mutant(mutant, target_code, test_code)
+                if is_killed:
+                    mutant.kill_status = "killed"
+                    killed_count += 1
+                else:
+                    mutant.kill_status = "alive"
+                    survived_count += 1
+            except Exception as e:
+                logger.warning(
+                    "MutationTester: 变异体 %s 执行出错: %s", mutant.mutant_id, e
+                )
+                mutant.kill_status = "error"  # 特殊标记：执行出错
+                error_count += 1
+
+            results.append(mutant)
+
+        # === 计算 MS ===
+        total = len(results)
+        ms = (killed_count / total * 100.0) if total > 0 else 0.0
+
+        return MutationTestSummary(
+            total_mutants=total,
+            killed_count=killed_count,
+            survived_count=survived_count,
+            error_count=error_count,
+            mutation_score=round(ms, 2),
+            results=results,
+            execution_time_ms=round((time.time() - start_time) * 1000, 2),
+        )
+
+    # --------------------------------------------------------
+    # 单变异体测试：注入 → 写临时文件 → 跑 pytest → 判定
+    # --------------------------------------------------------
+    def _test_single_mutant(
+        self,
+        mutant: MutationInfo,
+        target_code: str,
+        test_code: str,
+    ) -> bool:
+        """
+        测试单个变异体。
+
+        返回:
+            True  = 被杀死（pytest 返回码 1，有测试失败）
+            False = 存活（pytest 返回码 0，全部测试通过）
+
+        异常:
+            变异体注入失败 / pytest collection 错误（返回码 ≥ 2）→ 向上抛，
+            由 run() 捕获并计入 error_count。
+        """
+        # 1. AST 级注入
+        mutated_source = self._inject_mutant_ast(mutant, target_code)
+
+        # 2. 写入临时文件（唯一文件名，避免 import 冲突）
+        tmp_dir = tempfile.mkdtemp(prefix=f"mutant_{mutant.mutant_id}_")
+        unique_tag = os.path.basename(tmp_dir)
+        target_file = os.path.join(tmp_dir, f"target_{unique_tag}.py")
+        test_file = os.path.join(tmp_dir, f"test_{unique_tag}.py")
+
+        try:
+            with open(target_file, "w", encoding="utf-8") as f:
+                f.write(mutated_source)
+
+            with open(test_file, "w", encoding="utf-8") as f:
+                f.write(self._prepare_test_code(test_code, target_file))
+
+            # 3. 运行 pytest
+            old_cwd = os.getcwd()
+            os.chdir(tmp_dir)
+            try:
+                ret = pytest.main(
+                    ["-q", "--tb=no", "--no-header", "-p", "no:warnings", test_file]
+                )
+                # pytest 返回码：0=全通过, 1=有失败, ≥2=collection/内部错误
+                if ret == 0:
+                    return False  # 测试全过 → 变异体存活
+                if ret == 1:
+                    return True  # 有测试失败 → 变异体被杀死
+                # ret ≥ 2：pytest collection error / internal error
+                raise RuntimeError(f"pytest 返回码 {ret}（collection 或内部错误）")
+            finally:
+                os.chdir(old_cwd)
+        finally:
+            # 清理临时目录
+            try:
+                shutil.rmtree(tmp_dir)
+            except Exception:
+                pass
+
+    # --------------------------------------------------------
+    # 变异体注入核心：AST 级（不是字符串行替换）
+    # --------------------------------------------------------
+    def _inject_mutant_ast(
+        self, mutant: MutationInfo, target_code: str
+    ) -> str:
+        """
+        用 AST 级方式注入变异体，保证语法正确。
+
+        策略：
+        1. 解析 target_code → tree
+        2. 遍历 tree 找到与 mutant 匹配的 AST 节点
+           （匹配条件：lineno + operator 类型 + astunparse 后的 original_code 一致）
+        3. 对该节点应用对应算子的变异操作（复用 Mutator 的映射表）
+        4. astunparse(tree) → 返回完整变异后源码字符串
+
+        找不到匹配节点时，回退到字符串替换（兜底）。
+        """
+        try:
+            tree = ast.parse(target_code)
+        except SyntaxError:
+            logger.warning("MutationTester: target_code 语法错误，回退到原始代码")
+            return target_code
+
+        # 解析行号
+        lineno = self._extract_lineno(mutant.location)
+        operator = mutant.operator
+
+        # 在 tree 中找匹配节点并应用变异
+        injected = self._walk_and_mutate(tree, lineno, operator, mutant)
+        if injected:
+            # 修复缩进（astunparse 可能丢失顶层缩进）
+            return astunparse.unparse(tree).strip()
+
+        # === AST 注入失败，回退：字符串子串替换 ===
+        logger.debug(
+            "MutationTester: AST 注入未找到匹配节点，回退字符串替换 (%s %s)",
+            mutant.mutant_id, mutant.original_code[:40],
+        )
+        return self._fallback_string_replace(mutant, target_code)
+
+    def _walk_and_mutate(
+        self, tree: ast.Module, lineno: int, operator: str, mutant: MutationInfo
+    ) -> bool:
+        """
+        遍历 AST，找到匹配 mutant 的节点并就地变异。
+        返回 True 表示成功注入，False 表示未找到匹配节点。
+        """
+        for node in ast.walk(tree):
+            # 先做粗过滤：行号匹配 + 类型匹配
+            if not self._node_matches_operator(node, operator):
+                continue
+            if getattr(node, "lineno", -1) != lineno:
+                continue
+
+            # 再做精确过滤：astunparse(node).strip() == mutant.original_code
+            try:
+                node_unparsed = astunparse.unparse(node).strip()
+            except Exception:
+                continue
+
+            # LCR 的 mutant.original_code 含 "if " 或 "while " 前缀，
+            # 但我们要匹配的是 node.test（条件表达式本身）
+            if operator == "LCR":
+                # mutant.original_code 形如 "if (b == 0)" 或 "while True"
+                # 提取条件部分（去 if/while 前缀）
+                prefix_stripped = node_unparsed
+                orig_str = mutant.original_code.strip()
+                if orig_str.startswith("if "):
+                    orig_str = orig_str[3:].strip()
+                elif orig_str.startswith("while "):
+                    orig_str = orig_str[6:].strip()
+
+                # 这里 node 是 If/While 语句本身，不是 test 表达式
+                # 所以我们比较的是 astunparse(node.test)
+                test_unparsed = astunparse.unparse(node.test).strip()
+                if test_unparsed != orig_str:
+                    continue
+
+                # 应用 LCR：test → not (test)
+                node.test = ast.UnaryOp(op=ast.Not(), operand=node.test)
+                return True
+
+            # SDL：parent body 替换为 Pass
+            if operator == "SDL":
+                # node 是 Expr 语句，需要找到它的 parent body
+                parent_body, idx = self._find_parent_body(tree, node)
+                if parent_body is not None and idx >= 0:
+                    parent_body[idx] = ast.Pass()
+                    return True
+                continue
+
+            # ROR / AOR / CRP：比较 node 的 astunparse 输出
+            if node_unparsed != mutant.original_code.strip():
+                continue
+
+            # === 命中！应用变异 ===
+            if operator == "ROR" and isinstance(node, ast.Compare):
+                self._apply_ror_to_node(node, mutant)
+                return True
+            if operator == "AOR" and isinstance(node, (ast.BinOp, ast.AugAssign)):
+                self._apply_aor_to_node(node)
+                return True
+            if operator == "CRP" and isinstance(node, ast.Constant):
+                self._apply_crp_to_node(node, mutant)
+                return True
+
+        return False
+
+    @staticmethod
+    def _node_matches_operator(node: ast.AST, operator: str) -> bool:
+        """粗过滤：节点类型是否可能被该算子命中"""
+        if operator == "ROR":
+            return isinstance(node, ast.Compare)
+        if operator == "AOR":
+            return isinstance(node, (ast.BinOp, ast.AugAssign))
+        if operator == "CRP":
+            return isinstance(node, ast.Constant)
+        if operator == "LCR":
+            return isinstance(node, (ast.If, ast.While))
+        if operator == "SDL":
+            return (
+                isinstance(node, ast.Expr)
+                and isinstance(getattr(node, "value", None), ast.Call)
+            )
+        return False
+
+    # --------------------------------------------------------
+    # 具体变异应用（复用 Mutator 的映射表）
+    # --------------------------------------------------------
+    @staticmethod
+    def _apply_ror_to_node(node: ast.Compare, mutant: MutationInfo) -> None:
+        """
+        ROR：找到 original_code 对应的 op 索引，环替换成 mutated_code 的 op。
+        用 astunparse.deepcopy 避免修改原树（虽然 walk_and_mutate 不做 deepcopy，
+        但这里只改这一处）。
+        """
+        import copy as _copy
+        import astunparse  # noqa: F401  # type: ignore
+
+        original_target = mutant.original_code.strip()
+        # 逐个尝试替换哪个 op 能生成 mutant.mutated_code
+        from modules.mutator import Mutator as _Mut
+
+        for i, op in enumerate(node.ops):
+            op_type = type(op)
+            if op_type not in _Mut.ROR_MAP:
+                continue
+            candidate = _copy.deepcopy(node)
+            candidate.ops[i] = _Mut.ROR_MAP[op_type]()
+            if astunparse.unparse(candidate).strip() == mutant.mutated_code.strip():
+                # 找到了！替换原 node 的该 op
+                node.ops[i] = _Mut.ROR_MAP[op_type]()
+                return
+
+    @staticmethod
+    def _apply_aor_to_node(node: ast.BinOp | ast.AugAssign) -> None:
+        """AOR / AUGASSIGN：op 环替换"""
+        from modules.mutator import Mutator as _Mut
+
+        if isinstance(node, ast.BinOp):
+            if type(node.op) in _Mut.AOR_MAP:
+                node.op = _Mut.AOR_MAP[type(node.op)]()
+        elif isinstance(node, ast.AugAssign):
+            if type(node.op) in _Mut.AUGASSIGN_MAP:
+                node.op = _Mut.AUGASSIGN_MAP[type(node.op)]()
+
+    @staticmethod
+    def _apply_crp_to_node(node: ast.Constant, mutant: MutationInfo) -> None:
+        """CRP：直接用 mutated_code 解析出常量值"""
+        mutated_str = mutant.mutated_code.strip()
+        # 用 eval 安全地求值 Python 字面量（mutated_code 是 astunparse 产物，
+        # 只含 Python 字面量）
+        try:
+            node.value = eval(mutated_str)
+        except (SyntaxError, ValueError):
+            # eval 失败，保留原值（标记出错）
+            logger.warning("MutationTester: CRP eval 失败: %s", mutated_str)
+
+    # --------------------------------------------------------
+    # AST 辅助函数
+    # --------------------------------------------------------
+    @staticmethod
+    def _find_parent_body(
+        tree: ast.Module, target: ast.AST
+    ) -> tuple[list[ast.stmt] | None, int]:
+        """
+        从 tree 出发找到 target 所在的 parent body 列表和它的索引。
+        用于 SDL 语句删除。
+        """
+        for node in ast.walk(tree):
+            for field_name, field_value in ast.iter_fields(node):
+                if isinstance(field_value, list):
+                    for i, item in enumerate(field_value):
+                        if item is target:
+                            return field_value, i
+        return None, -1
+
+    @staticmethod
+    def _extract_lineno(location: str) -> int:
+        """从 location 字符串提取行号，如 '第3行' → 3"""
+        match = re.search(r"第(\d+)行", location)
+        if match:
+            return int(match.group(1))
+        return -1
+
+    @staticmethod
+    def _fallback_string_replace(mutant: MutationInfo, source: str) -> str:
+        """AST 注入失败时的兜底：子串替换"""
+        original = mutant.original_code.strip()
+        mutated = mutant.mutated_code.strip()
+
+        if not original:
+            return source
+
+        if original in source:
+            return source.replace(original, mutated, 1)
+
+        # 大小写/空白宽松匹配
+        lines = source.split("\n")
+        for i, line in enumerate(lines):
+            if original in line:
+                lines[i] = line.replace(original, mutated, 1)
+                return "\n".join(lines)
+
+        return source  # 彻底失败：返回原代码（变异体不会被杀死）
+
+    # --------------------------------------------------------
+    # 测试代码准备（同步骤17逻辑）
+    # --------------------------------------------------------
+    @staticmethod
+    def _prepare_test_code(test_code: str, target_file: str) -> str:
+        """确保测试代码能正确 import 被测模块"""
+        target_name = Path(target_file).stem
+        lines = test_code.strip().split("\n")
+
+        if any("import" in ln and target_name in ln for ln in lines):
+            return test_code
+
+        try:
+            tree = ast.parse(test_code)
+            called_funcs: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                    called_funcs.add(node.func.id)
+            if called_funcs:
+                import_line = f"from {target_name} import {', '.join(sorted(called_funcs))}"
+                return import_line + "\n" + test_code
+        except SyntaxError:
+            pass
+
+        return (
+            f"import sys\nsys.path.insert(0, '.')\n"
+            f"from {target_name} import *\n{test_code}"
+        )
+
+    # --------------------------------------------------------
+    # 与步骤20联动的便捷方法
+    # --------------------------------------------------------
+    @staticmethod
+    def format_for_feedback(summary: MutationTestSummary) -> list[dict]:
+        """
+        将 MutationTestSummary 格式化为步骤20（变异反馈生成器）可直接消费的格式。
+        只返回存活的变异体（需要 LLM 生成能杀死它们的测试）。
+        """
+        survived = [m for m in summary.results if m.kill_status == "alive"]
+        return [
+            {
+                "mutant_id": m.mutant_id,
+                "operator": m.operator,
+                "location": m.location,
+                "original_code": m.original_code,
+                "mutated_code": m.mutated_code,
+                "killed_status": m.kill_status,
+            }
+            for m in survived
+        ]

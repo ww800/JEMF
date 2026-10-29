@@ -21,6 +21,9 @@ from .prompt_builder import PromptBuilder
 from .feedback_builder import FeedbackBuilder
 from .error_parser import ErrorParser
 from .executor import CoverageAnalyzer, ExecutionFeedbackGenerator
+from .mutator import Mutator
+from .mutation_tester import MutationTester
+from .mutation_feedback import MutationFeedbackGenerator
 
 __all__ = [
     "BaseLLMClient",
@@ -33,4 +36,7 @@ __all__ = [
     "ErrorParser",
     "ExecutionFeedbackGenerator",
     "CoverageAnalyzer",
+    "Mutator",
+    "MutationTester",
+    "MutationFeedbackGenerator",
 ]

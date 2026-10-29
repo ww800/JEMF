@@ -105,3 +105,22 @@ class CoverageAnalysisResult(BaseModel):
         default_factory=list,
         description="供步骤12 build_coverage_prompt() 直接消费的格式，每个 dict 含 {line, branch_type, condition}",
     )
+
+
+class MutationTestSummary(BaseModel):
+    """
+    变异测试执行汇总结果（步骤19，MutationTester 输出）。
+
+    逐个变异体注入被测代码、运行测试、判断杀死状态后聚合统计，
+    被步骤20（变异反馈生成器）和步骤26（主流程变异终止条件判断）直接消费。
+    """
+
+    total_mutants: int = Field(description="参与测试的变异体总数")
+    killed_count: int = Field(description="被杀死的变异体数（测试失败）")
+    survived_count: int = Field(description="存活变异体数（测试通过）")
+    error_count: int = Field(description="执行出错的变异体数（语法错/运行异常，非杀死也非存活）")
+    mutation_score: float = Field(
+        description="变异杀死率 MS = killed / total × 100%（变更10：不做等价变异体排除）"
+    )
+    results: list[MutationInfo] = Field(description="更新 kill_status 后的完整变异体列表")
+    execution_time_ms: float = Field(default=0.0, description="总执行耗时（毫秒）")
