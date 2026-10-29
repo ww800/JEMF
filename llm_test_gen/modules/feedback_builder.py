@@ -66,6 +66,7 @@ class ErrorCode(str, Enum):
     # 超时与资源类
     TIMEOUT_ERROR = "E301"          # 执行超时
     MEMORY_ERROR = "E302"           # 内存不足
+    TIMEOUT = "E303"                # 新增：TimeoutError / 含 timeout 关键词（步骤15专用，方案A复用）
 
     # 覆盖率类
     COVERAGE_INSUFFICIENT = "W001"  # 覆盖率不足
@@ -117,7 +118,7 @@ def map_error_to_code(error_type: str, error_message: str = "") -> ErrorCode:
         "KeyError": ErrorCode.KEY_ERROR,
         "FileNotFoundError": ErrorCode.FILE_NOT_FOUND,
         # 超时与资源类
-        "TimeoutError": ErrorCode.TIMEOUT_ERROR,
+        "TimeoutError": ErrorCode.TIMEOUT,       # 步骤15：专项通道 E303，优先于 E301
         "MemoryError": ErrorCode.MEMORY_ERROR,
         "RecursionError": ErrorCode.MEMORY_ERROR,
     }
@@ -125,12 +126,12 @@ def map_error_to_code(error_type: str, error_message: str = "") -> ErrorCode:
     if error_type in type_mapping:
         return type_mapping[error_type]
 
-    # 关键词兜底：覆盖率相关
+    # 关键词兜底：timeout / 覆盖率
     combined = f"{error_type} {error_message}".lower()
+    if "timeout" in combined or "超时" in combined:
+        return ErrorCode.TIMEOUT
     if "coverage" in combined or "cov" in combined:
         return ErrorCode.COVERAGE_INSUFFICIENT
-    if "timeout" in combined or "超时" in combined:
-        return ErrorCode.TIMEOUT_ERROR
     if "syntax" in combined or "语法" in combined:
         return ErrorCode.SYNTAX_ERROR
 

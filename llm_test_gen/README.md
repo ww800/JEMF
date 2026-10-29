@@ -11,6 +11,9 @@
 | 3 | **pytest 结构化解析** | test_runner | 自动提取 `passed`(bool) + `failures[].error_type` + `failures[].error_message` + traceback 摘要 |
 | 4 | **反馈闭环** | prompt_builder + feedback_builder + template_config | 步骤8：基础三层框架；步骤12：执行反馈模板+错误码；步骤13：变异反馈模板；步骤14：模板参数化改造——所有约束/阈值/话术接入配置文件，支持开关与动态调整 |
 | 5 | **代码上下文解析** | code_parser + branch_extractor + complexity_calculator + context | 步骤9：函数名/参数/行数/标识符（含import名）；步骤10：分支与异常提取；步骤11：圈复杂度计算+等级标签+功能类型标注（为变更12分组汇总提供基础） |
+| 6 | **报错信息解析** | error_parser | 步骤15：自动提取错误类型/详情/行号，基于错误码分级标注致命/严重/轻微（复用步骤12 ErrorCode + map_error_to_code，新增 E303/Timeout 专项通道，变更13 七种映射表） |
+| 7 | **执行反馈生成** | executor | 步骤16：编排 ErrorParser + FeedbackBuilder，自动拼接标准化修复反馈；支持基础版/扩充版切换；批量按严重程度排序；为步骤26路由做准备 |
+| 8 | **覆盖率统计与分支定位** | executor (CoverageAnalyzer) | 步骤17：集成 coverage.py API 统计行/分支覆盖率，结合 BranchExtractor 将未覆盖行映射到业务分支，输出直接兼容步骤12 build_coverage_prompt() |
 
 ## 项目结构（五层架构）
 
@@ -32,17 +35,18 @@ llm_test_gen/
 ├── models/                     # 数据模型层
 │   ├── __init__.py             # ✅ 导出 FunctionContext / BranchInfo / RaiseInfo
 │   ├── context.py              # ✅ 代码上下文 Pydantic 模型
-│   └── result.py               # 🚧 测试结果/评估报告对象
+│   └── result.py               # ✅ 步骤15-17：错误解析/执行反馈/覆盖率分析结果模型
 │
 ├── modules/                    # 能力模块层
 │   ├── __init__.py             # ✅ 导出 get_llm_client / LLMResponse / PromptBuilder / FeedbackBuilder
 │   ├── llm_client.py           # ✅ 模型接入抽象层（OpenAI 兼容，带 TokenUsage）
 │   ├── prompt_builder.py       # ✅ 步骤8基础 + 步骤14参数化改造
 │   ├── feedback_builder.py     # ✅ 步骤8基础 + 步骤12（执行反馈+错误码）+ 步骤13（变异反馈）+ 步骤14参数化改造
-│   ├── code_parser.py          # ✅ 步骤9重做：基础语法解析（函数名/参数/行数/标识符含import名）
-│   ├── branch_extractor.py     # ✅ 步骤10：分支与异常提取（AST识别分支节点和raise节点）
+│   ├── error_parser.py         # ✅ 步骤15：报错解析+分级标注（复用步骤12错误码，新增 E303/Timeout）
+│   ├── executor.py             # ✅ 步骤16+17：执行反馈生成器(ExecutionFeedbackGenerator) + 覆盖率分析器(CoverageAnalyzer，集成coverage.py)
+│   ├── code_parser.py          # ✅ 步骤9：基础语法解析（函数名/参数/行数/标识符含import名）
+│   ├── branch_extractor.py     # ✅ 步骤10：分支与异常提取
 │   ├── complexity_calculator.py # ✅ 步骤11：圈复杂度计算+等级标签+功能类型标注
-│   ├── executor.py             # 🚧 执行反馈 + coverage 覆盖率统计
 │   ├── mutator.py              # 🚧 自研 AST 变异（替代 mutmut）
 │   ├── hallucination_filter.py # 🚧 幻觉过滤六级规则
 │   └── selector.py             # 🚧 联合筛选与排序
@@ -220,6 +224,169 @@ result.line_count             # 源码有效行数
 - 提供 `fill_context(ctx)` 便捷方法，将复杂度和等级直接回填 `FunctionContext`
 - 等级标签用于步骤38（分层抽样比例控制），功能类型标签用于步骤40（按功能分组汇总），对应变更12
 
+#### 报错信息解析与分级标注（error_parser）
+
+`ErrorParser`（步骤15，方案A：复用步骤12的 `ErrorCode` 枚举和 `map_error_to_code()`）自动解析 pytest 报错并做分级标注：
+
+```python
+from modules.error_parser import ErrorParser
+
+failure = {
+    "error_type": "AssertionError",
+    "error_message": "assert 2.0 == 4",
+    "test_name": "test_divide",
+    "line": 2,
+}
+
+result = ErrorParser.parse(failure)
+
+result.error_code  # "E101"
+result.severity    # "轻微"
+result.line_number # 2（若 failure 未给 line，自动从 error_message 正则兜底提取）
+```
+
+**分级规则**（变更13七种核心类型）：
+
+| 等级 | 错误类型 | 错误码 |
+|---|---|---|
+| 致命 | SyntaxError / ImportError / AttributeError | E001 / E004 / E104 |
+| 严重 | TypeError / Timeout（步骤15新增 E303 专项通道） | E102 / E303 |
+| 轻微 | AssertionError | E101 |
+
+- 超时识别：`TimeoutError` 和错误消息含 "timeout" 关键词的均归入 E303
+- 批量解析：`ErrorParser.parse_batch([...])` 一次处理多条 failure 字典
+- 输出被步骤16（执行反馈生成器）和步骤15路由直接消费
+
+#### 执行反馈生成器（executor）
+
+`ExecutionFeedbackGenerator`（步骤16）是步骤15(ErrorParser) 和步骤12(FeedbackBuilder) 的**编排层**，自动将解析后的报错转化为标准化修复反馈：
+
+```python
+from modules.executor import ExecutionFeedbackGenerator
+
+gen = ExecutionFeedbackGenerator()  # 默认从 template_config.enable_error_code_routing 读取模式
+
+result = gen.generate_single(
+    failure_info={
+        "error_type": "AssertionError", "error_message": "assert 2.0 == 4",
+        "test_name": "test_divide", "line": 2,
+        "traceback_snippet": "assert 2.0 == 4\nAssertionError",
+    },
+    target_code=target_code_str,
+    test_code="def test_divide(): assert divide(4,2) == 2.0",
+    round_num=1,
+)
+
+result.feedback_text  # 修复 prompt（扩充版含错误码+分级 header）
+result.severity       # "轻微"
+result.error_code     # "E101"
+result.mode           # "extended" / "basic"
+result.parsed_error   # 原始 ErrorParseResult（扩充版保留便于路由复用）
+```
+
+**模式说明**：
+
+| 模式 | 输出 | 适用场景 |
+|---|---|---|
+| 基础版 (`basic`) | 精简反馈：错误类型+消息+行号+用例名 | 纯 LLM 基线对比（步骤26 baseline 分支） |
+| 扩充版 (`extended`) | 调用 `FeedbackBuilder.build_fix_prompt()`，附加分级 header + 错误码标注 + 行号锚定 + 修复约束 + 轮次标记 | 完整方法默认配置 |
+
+**批量模式**：
+- 扩充版：逐个生成，按 `致命→严重→轻微` 排序后返回多条
+- 基础版：所有 failure 合并为一条汇总反馈，返回第一条的 error_code/severity 作为代表
+
+**分级路由逻辑**（为步骤26主流程状态机的 If-Else 路由做准备）：
+- 致命（SyntaxError / ImportError）→ 扩充版自动附加"重新生成"标记
+- 严重（TypeError / Timeout）→ 标准修复流程
+- 轻微（AssertionError）→ 定向断言修复
+
+**API 速查**：
+
+```python
+gen = ExecutionFeedbackGenerator()          # 默认 mode 从 config 读
+gen = ExecutionFeedbackGenerator(True)      # 强制扩充版
+gen = ExecutionFeedbackGenerator(False)     # 强制基础版
+
+gen.set_mode(True)                          # 运行时切换，不影响 config
+gen.generate_single(failure, target, test, round)
+gen.generate_batch([failures], target, test, round)
+```
+
+#### 覆盖率统计与分支定位（CoverageAnalyzer）
+
+`CoverageAnalyzer`（步骤17）集成 coverage.py API，自动统计**行覆盖率**与**分支覆盖率**，并将未覆盖行定位到具体的业务分支（if/elif/for/while/try/except）。输出直接兼容步骤12的 `FeedbackBuilder.build_coverage_prompt()`。
+
+```python
+from modules.executor import CoverageAnalyzer
+
+analyzer = CoverageAnalyzer()
+
+result = analyzer.analyze(
+    target_code="""
+def divide(a, b):
+    if b == 0:
+        raise ValueError("除数不能为0")
+    if a < 0:
+        return -(-a / b)
+    return a / b
+""",
+    test_code="""
+def test_normal():
+    assert divide(6, 3) == 2.0
+
+def test_zero_div():
+    import pytest
+    with pytest.raises(ValueError):
+        divide(1, 0)
+""",
+)
+
+result.line_coverage_rate           # 0.714 (5/7 有效行被覆盖)
+result.branch_coverage_rate         # 0.5   (2 个分支中 1 个被覆盖)
+result.uncovered_lines              # [2, 6]
+result.mapped_uncovered_branches   # [{"line": 5, "branch_type": "if", "condition": "(a < 0)"}]
+```
+
+**格式化为步骤12直接消费**：
+
+```python
+formatted = analyzer.format_for_feedback(result)
+# formatted = {
+#     "uncovered_lines": [2, 6],
+#     "uncovered_branches": [{"line": 5, "branch_type": "if", "condition": "(a < 0)"}],
+#     "line_coverage_rate": 0.714,
+#     "branch_coverage_rate": 0.5,
+# }
+
+# 直接喂给步骤12
+fb.build_coverage_prompt(
+    test_code=test_code,
+    target_code=target_code,
+    uncovered_lines=formatted["uncovered_lines"],
+    uncovered_branches=formatted["uncovered_branches"],
+    current_coverage=result.line_coverage_rate,
+)
+```
+
+**核心机制**：
+
+| 维度 | 计算逻辑 |
+|---|---|
+| 行覆盖率 | coverage.py API 收集已执行行号，与源码有效行（剔除空行/注释）对比 |
+| 分支覆盖率 | 结合步骤10 BranchExtractor 结果，判断每个分支的**分支体**（跳过 if/for 等定义行）是否有被覆盖的行 |
+| 未覆盖分支映射 | 将未覆盖行号映射到对应的 if/elif/for/while/try/except 分支节点，输出 `{line, branch_type, condition}` 字典列表 |
+
+**关键设计细节**：
+- 临时文件每次调用用**唯一文件名**（从临时目录名派生），避免 Python `sys.modules` 缓存冲突导致的 pytest `import file mismatch` 错误
+- 写入临时文件前对 `target_code` / `test_code` 做 `strip()`，确保 coverage 追踪的磁盘行号与内部计算的行号体系一致
+- `finally` 块保证临时目录必定清理，不残留 `cov_*` 目录
+- coverage 未安装时给出明确 `ImportError` 提示
+
+**与其他步骤联动**：
+- **步骤10（BranchExtractor）**：`CoverageAnalyzer` 内部调用 `BranchExtractor.extract()` 获取所有分支节点，作为分支覆盖率计算的基础
+- **步骤12（FeedbackBuilder.build_coverage_prompt）**：`format_for_feedback()` 输出的 `uncovered_lines` / `uncovered_branches` 直接作为参数
+- **步骤26（主流程状态机）**：主循环中"覆盖率不足"路由将消费 `CoverageAnalysisResult` 的覆盖率数值作为终止条件判断
+
 ### 运行方式
 
 ```bash
@@ -289,7 +456,9 @@ LLM_MODEL_NAME=deepseek-chat
 - ~~执行反馈模板扩展~~（步骤12 已完成：ErrorCode 错误码 + 运行失败修复/覆盖率补充两套模板）
 - ~~变异反馈模板~~（步骤13 已完成：单/批量变异反馈 + 等价变异体标记，变更10口径）
 - ~~模板参数化改造~~（步骤14 已完成：`template_config.py` 集中管理约束/阈值/话术/开关）
-- If-Else 启发式路由（步骤15：依赖步骤14的 `enable_error_code_routing` 开关和 `map_error_to_code()`，变更3）
+- ~~报错解析与分级标注~~（步骤15 已完成：`error_parser.py`，复用 ErrorCode + map_error_to_code，新增 E303/Timeout 专项通道，变更13 七种映射表）
+- ~~执行反馈生成器~~（步骤16 已完成：`executor.py`，ExecutionFeedbackGenerator，结合 ErrorParser 分级结果自动拼接反馈，基础版/扩充版切换，批量按严重程度排序）
+- ~~覆盖率统计与分支定位~~（步骤17 已完成：`executor.py` 新增 CoverageAnalyzer，集成 coverage.py API，行覆盖率+分支覆盖率，未覆盖行映射到业务分支，输出供步骤12 build_coverage_prompt() 直接消费）
 - 变异测试模块（步骤18-20：`mutator.py` 自研 AST 变异，替代 mutmut；依赖步骤13的变异反馈模板输出）
 - 幻觉过滤六级规则（`hallucination_filter.py`）
 - 联合筛选与覆盖率/杀死率指标

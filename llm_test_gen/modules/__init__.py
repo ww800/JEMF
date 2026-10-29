@@ -19,6 +19,8 @@ from .llm_client import (
 )
 from .prompt_builder import PromptBuilder
 from .feedback_builder import FeedbackBuilder
+from .error_parser import ErrorParser
+from .executor import CoverageAnalyzer, ExecutionFeedbackGenerator
 
 __all__ = [
     "BaseLLMClient",
@@ -28,4 +30,7 @@ __all__ = [
     "get_llm_client",
     "PromptBuilder",
     "FeedbackBuilder",
+    "ErrorParser",
+    "ExecutionFeedbackGenerator",
+    "CoverageAnalyzer",
 ]

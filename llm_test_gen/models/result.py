@@ -9,6 +9,7 @@
 """
 
 from pydantic import BaseModel, Field
+from typing import Any, Optional
 
 
 class MutationInfo(BaseModel):
@@ -37,4 +38,70 @@ class MutationInfo(BaseModel):
     kill_status: str = Field(
         default="alive",
         description="杀死状态：killed / alive / equivalent",
+    )
+
+
+class ErrorParseResult(BaseModel):
+    """
+    报错解析结果（步骤15，方案A：复用步骤12错误码）。
+
+    描述一条 pytest 执行报错的完整解析结果，
+    被步骤16（执行反馈生成器）和后续步骤15路由直接消费。
+    """
+
+    error_type: str = Field(description="错误类型名，如 'AssertionError'")
+    error_message: str = Field(description="错误详情文本")
+    test_name: str = Field(description="失败的测试用例名")
+    line_number: Optional[int] = Field(default=None, description="报错行号（若能提取）")
+    error_code: str = Field(description="结构化错误码，如 'E101'")
+    severity: str = Field(description="分级标注：致命 / 严重 / 轻微")
+    traceback_snippet: Optional[str] = Field(default=None, description="traceback 摘要")
+
+
+class ExecutionFeedbackResult(BaseModel):
+    """
+    执行反馈生成结果（步骤16，执行反馈生成器输出）。
+
+    由 ExecutionFeedbackGenerator 产出，
+    被步骤26主流程状态机直接消费。
+    """
+
+    feedback_text: str = Field(description="最终反馈文本（基础版精简 / 扩充版为完整修复 prompt）")
+    error_code: str = Field(description="结构化错误码（如 'E101'）")
+    severity: str = Field(description="分级标注：致命 / 严重 / 轻微")
+    line_number: Optional[int] = Field(default=None, description="报错行号")
+    mode: str = Field(description="反馈模式：'basic' / 'extended'")
+    parsed_error: Optional[ErrorParseResult] = Field(default=None, description="原始解析结果（扩充版保留便于路由复用）")
+
+
+class BranchCoverageInfo(BaseModel):
+    """单个分支的覆盖情况（步骤17，BranchExtractor + CoverageAnalyzer 联合输出）"""
+
+    branch: Any = Field(description="步骤10的 BranchInfo 对象（Any 避免循环导入）")
+    is_covered: bool = Field(description="该分支是否被测试覆盖")
+    uncovered_line_numbers: list[int] = Field(
+        default_factory=list, description="该分支内未覆盖的具体行号列表"
+    )
+
+
+class CoverageAnalysisResult(BaseModel):
+    """
+    覆盖率分析结果（步骤17，CoverageAnalyzer 输出）。
+
+    行覆盖率 + 分支覆盖率双维度统计，
+    未覆盖行映射到具体业务分支（if/elif/for/while/try/except），
+    输出直接兼容步骤12的 build_coverage_prompt(uncovered_lines=, uncovered_branches=)。
+    """
+
+    total_lines: int = Field(description="被测代码有效总行数（剔除空行和注释）")
+    covered_lines: int = Field(description="已覆盖有效行数")
+    uncovered_lines: list[int] = Field(description="未覆盖的有效行号列表")
+    line_coverage_rate: float = Field(description="行覆盖率 0.0 ~ 1.0")
+    total_branches: int = Field(description="分支总数（来自 BranchExtractor）")
+    covered_branches: int = Field(description="已覆盖分支数")
+    uncovered_branches: list[BranchCoverageInfo] = Field(description="未覆盖分支详情")
+    branch_coverage_rate: float = Field(description="分支覆盖率 0.0 ~ 1.0")
+    mapped_uncovered_branches: list[dict] = Field(
+        default_factory=list,
+        description="供步骤12 build_coverage_prompt() 直接消费的格式，每个 dict 含 {line, branch_type, condition}",
     )
