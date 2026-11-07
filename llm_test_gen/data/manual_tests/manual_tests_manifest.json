@@ -1,0 +1,26 @@
+[
+  {
+    "sample_id": "more-itertools::more_itertools/recipes.py::unique",
+    "project": "more-itertools",
+    "method_name": "unique",
+    "class_name": "",
+    "target_file": "more_itertools/recipes.py",
+    "status": "success",
+    "reason": "",
+    "source_test_file": "E:\\files\\llm-test-generator\\test-generator\\llm_test_gen\\data\\projects\\more-itertools-10.5.0\\tests\\test_recipes.py",
+    "source_test_line": 444,
+    "output_path": "E:\\files\\llm-test-generator\\test-generator\\llm_test_gen\\data\\manual_tests\\more-itertools\\unique.py"
+  },
+  {
+    "sample_id": "click::src/click/core.py::Option.to_info_dict",
+    "project": "click",
+    "method_name": "to_info_dict",
+    "class_name": "Option",
+    "target_file": "src/click/core.py",
+    "status": "success",
+    "reason": "",
+    "source_test_file": "E:\\files\\llm-test-generator\\test-generator\\llm_test_gen\\data\\projects\\click-8.1.8\\tests\\test_info_dict.py",
+    "source_test_line": 211,
+    "output_path": "E:\\files\\llm-test-generator\\test-generator\\llm_test_gen\\data\\manual_tests\\click\\to_info_dict.py"
+  }
+]

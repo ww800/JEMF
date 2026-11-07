@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -118,6 +119,7 @@ class Pipeline:
         target_file: Optional[str | Path] = None,
         mutants: Optional[list[MutationInfo]] = None,
         evaluation_cache: Optional[dict[str, Any]] = None,
+        method_line_range: Optional[tuple[int, int]] = None,
     ) -> None:
         """
         参数:
@@ -133,6 +135,7 @@ class Pipeline:
             target_file: 被测文件路径（Pynguin 与人工测试定位用）
             mutants: 可选预生成变异体池（离线验证缩减规模用；默认按被测代码全量生成）
             evaluation_cache: 可选共享评估缓存（离线验证复用同一份指标结果）
+            method_line_range: 目标方法行区间；整模块输入（B3）时用于收敛覆盖率与变异口径
         """
         self.settings = get_settings()
         self.profile = profile or get_profile(config_name)
@@ -182,15 +185,23 @@ class Pipeline:
         self.pynguin_runner = PynguinRunner(
             output_dir=self.profile.pynguin_output_dir,
             timeout_seconds=self.profile.pynguin_timeout_seconds,
+            search_time=self.profile.pynguin_search_time,
         )
         self.manual_loader = ManualTestLoader(self.profile.manual_tests_dir)
 
         # 目标上下文与变异体（一次生成，所有轮次复用，保证同口径）
         self.target_context = self._build_context()
+        self.method_line_range = method_line_range
         if mutants is not None:
             self.mutants = list(mutants)
         else:
             self.mutants = generate_mutants(self.target_code)
+            # 整模块输入（B3）时只保留目标方法行区间内的变异体，与单方法口径对齐
+            if self.method_line_range is not None:
+                lo, hi = self.method_line_range
+                self.mutants = [
+                    m for m in self.mutants if lo <= self._mutant_line(m) <= hi
+                ]
 
         # 运行态
         self._rounds: list[RoundRecord] = []
@@ -345,14 +356,22 @@ class Pipeline:
     def _prepare_initial(self, initial_test_code: Optional[str]) -> tuple[str, str, Optional[str]]:
         """按来源生成/加载初始测试代码；返回 (code, status, fail_reason)"""
         if self.profile.source == "pynguin":
-            module_name = (
-                self.target_file.stem if self.target_file is not None else self.sample.method_name
-            )
+            project_root, qualname = self._pynguin_target()
             result = self.pynguin_runner.generate(
-                self.target_code, module_name=module_name, seed=self.seed
+                self.target_code,
+                module_name=qualname or self.sample.method_name,
+                seed=self.seed,
+                project_path=project_root,
+                module_qualname=qualname,
             )
             if result.status == "success" and result.test_code.strip():
-                return result.test_code, "ok", None
+                # Pynguin 以模块为单位生成，这里只保留覆盖目标方法的用例
+                selected = PynguinRunner.select_tests_for_method(
+                    result.test_code, self.sample.method_name
+                )
+                if selected.strip():
+                    return selected, "ok", None
+                return "", "skipped", "pynguin_target_method_not_covered"
             return "", result.status, result.fail_reason
 
         if self.profile.source == "manual":
@@ -749,7 +768,11 @@ class Pipeline:
         for name, unit_code in units:
             single_code = self._compose_code(prefix, [unit_code])
             covered, killed = self.evaluator.evaluate_candidate(
-                self.target_code, single_code, mutants=self.mutants, seed=self.seed
+                self.target_code,
+                single_code,
+                mutants=self.mutants,
+                seed=self.seed,
+                line_range=self.method_line_range,
             )
             candidates.append(
                 CandidateTest(
@@ -763,7 +786,7 @@ class Pipeline:
 
         selection = self.selector.select(
             candidates,
-            total_coverable_lines=len(valid_line_numbers(self.target_code)),
+            total_coverable_lines=len(self._valid_lines()),
             total_mutants=len(self.mutants),
         )
         selected_map = {candidate.test_id: candidate for candidate in candidates}
@@ -934,7 +957,38 @@ class Pipeline:
             mutants=self.mutants,
             seed=self.seed,
             compute_mutation=True,
+            line_range=self.method_line_range,
         )
+
+    def _valid_lines(self) -> set[int]:
+        """有效行集合；整模块输入时收敛到目标方法行区间"""
+        return valid_line_numbers(self.target_code, self.method_line_range)
+
+    @staticmethod
+    def _mutant_line(mutant: MutationInfo) -> int:
+        """从变异体 location（如 '第12行 if条件'）解析行号"""
+        match = re.search(r"第(\d+)行", mutant.location or "")
+        return int(match.group(1)) if match else -1
+
+    def _pynguin_target(self) -> tuple[Optional[Path], str]:
+        """
+        推导 Pynguin 需要的（项目根, 模块限定名）。
+
+        项目根 = 向上回溯到不再含 __init__.py 的目录，
+        限定名 = 被测文件相对项目根的路径（去后缀、斜杠转点）。
+        click 这类 src 布局会自然停在 src/ 下，无需特判。
+        """
+        if self.target_file is None:
+            return None, ""
+        target = self.target_file.resolve()
+        project_root = target.parent
+        while (project_root / "__init__.py").exists() and project_root.parent != project_root:
+            project_root = project_root.parent
+        try:
+            rel = target.relative_to(project_root).with_suffix("")
+        except ValueError:
+            return None, ""
+        return project_root, ".".join(rel.parts)
 
     def _metric_with_hr(self, outcome: EvalOutcome, hr: float) -> dict[str, Any]:
         metrics = dict(outcome.metrics)
@@ -979,8 +1033,8 @@ class Pipeline:
             "total_mutants": 0,
             "full_mutant_count": len(self.mutants),
             "covered_lines": [],
-            "uncovered_lines": sorted(valid_line_numbers(self.target_code)),
-            "total_coverable_lines": len(valid_line_numbers(self.target_code)),
+            "uncovered_lines": sorted(self._valid_lines()),
+            "total_coverable_lines": len(self._valid_lines()),
             "mutation_sampling_enabled": False,
         }
 

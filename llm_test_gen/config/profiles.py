@@ -128,6 +128,11 @@ class ProfileConfig(BaseModel):
 
     # ---- 外部工具参数 ----
     pynguin_timeout_seconds: int = Field(default=300, gt=0, description="Pynguin 单次生成超时")
+    pynguin_search_time: int = Field(
+        default=60,
+        gt=0,
+        description="Pynguin 搜索时长（秒）；官方默认 600s，本地实验需显式收敛",
+    )
     pynguin_output_dir: str = Field(
         default="outputs/experiments/pynguin", description="Pynguin 输出目录（相对项目根）"
     )

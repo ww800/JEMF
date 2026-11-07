@@ -173,6 +173,55 @@ def _detect_top_package(target_file: Path, project_root: Path) -> str:
     return name
 
 
+def extract_module_source(
+    target_file: Path, method_name: str
+) -> tuple[str, tuple[int, int] | None]:
+    """
+    返回（带 sys.path 引导的整模块源码, 目标方法在其中的行号区间）。
+
+    供 B3（Pynguin）使用：Pynguin 以模块为单位分析，只喂单个方法会因缺少
+    同模块依赖而无法生成有效测试。这里保留整模块，再通过行区间把覆盖率
+    与变异统计收敛回目标方法，保证与其它组同口径。
+
+    bootstrap 行插在 `from __future__` 之后，避免触发
+    "future imports must occur at the beginning of the file"。
+    """
+    source = target_file.read_text(encoding="utf-8")
+    project_root = _detect_project_root(target_file)
+    import_root = project_root
+    if target_file.resolve().is_relative_to(project_root / "src"):
+        import_root = project_root / "src"
+    bootstrap = (
+        "import sys as _jemf_sys; "
+        f"_jemf_sys.path.insert(0, r'{import_root}') "
+        f"if r'{import_root}' not in _jemf_sys.path else None"
+    )
+
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source, None
+
+    insert_after = 0
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+            insert_after = max(insert_after, node.end_lineno or node.lineno)
+
+    lines = source.splitlines(keepends=True)
+    lines.insert(insert_after, bootstrap + "\n")
+    code = "".join(lines).strip()
+
+    # strip 会改变行号，必须基于最终代码重新定位方法区间
+    try:
+        final_tree = ast.parse(code)
+    except SyntaxError:
+        return code, None
+    for node in ast.walk(final_tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == method_name:
+            return code, (node.lineno, node.end_lineno or node.lineno)
+    return code, None
+
+
 # ============================================================
 # 2. 初始测试代码
 # ============================================================

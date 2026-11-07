@@ -41,6 +41,7 @@ except ImportError:  # pragma: no cover
 
 from config.template_config import get_template_config
 from models.result import MutationInfo, MutationTestSummary
+from modules.executor import _module_level_names
 from modules.mutator import Mutator
 
 logger = logging.getLogger(__name__)
@@ -537,9 +538,16 @@ class MutationTester:
             for node in ast.walk(tree):
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                     called_funcs.add(node.func.id)
-            if called_funcs:
-                import_line = f"from {target_name} import {', '.join(sorted(called_funcs))}"
-                return import_line + "\n" + test_code
+            # 只导入被测模块真正定义的名字，避免把 set()/list() 等内置函数当模块符号
+            # 导入而触发 ImportError（B3 的 Pynguin 用例会直接调用内置函数）
+            named_funcs = sorted(called_funcs & _module_level_names(target_file))
+            if named_funcs:
+                # 同时 import *：被测模块的模块级常量常被用例直接引用
+                return (
+                    f"from {target_name} import {', '.join(named_funcs)}\n"
+                    f"from {target_name} import *  # noqa: F401,F403\n"
+                    + test_code
+                )
         except SyntaxError:
             pass
 

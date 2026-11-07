@@ -281,6 +281,28 @@ class ExecutionFeedbackGenerator:
 # ============================================================
 # 步骤17：覆盖率分析器
 # ============================================================
+def _module_level_names(target_file: str) -> set[str]:
+    """
+    读取被测临时模块，返回其模块级定义名（函数 / 类 / 赋值变量）。
+
+    用于在生成测试文件里只 import 目标模块真正提供的名字：
+    生成代码中的 set()/list()/len() 属于内置函数，导入会直接 ImportError。
+    """
+    try:
+        tree = ast.parse(Path(target_file).read_text(encoding="utf-8"))
+    except (SyntaxError, OSError):
+        return set()
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+    return names
+
+
 class CoverageAnalyzer:
     """
     覆盖率统计与分支定位器（步骤17）。
@@ -330,7 +352,12 @@ class CoverageAnalyzer:
     # --------------------------------------------------------
     # 主入口
     # --------------------------------------------------------
-    def analyze(self, target_code: str, test_code: str) -> CoverageAnalysisResult:
+    def analyze(
+        self,
+        target_code: str,
+        test_code: str,
+        line_range: tuple[int, int] | None = None,
+    ) -> CoverageAnalysisResult:
         """
         核心方法：统计覆盖率并定位未覆盖分支。
 
@@ -377,7 +404,7 @@ class CoverageAnalyzer:
                 f.write(self._prepare_test_code(test_code, target_file))
 
             return self._run_coverage_analysis(
-                target_code, target_file, test_file, tmp_dir
+                target_code, target_file, test_file, tmp_dir, line_range
             )
         finally:
             self._cleanup_tmp(tmp_dir)
@@ -435,15 +462,18 @@ class CoverageAnalyzer:
             for node in ast.walk(tree):
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                     called_funcs.add(node.func.id)
-            if called_funcs:
-                named = ", ".join(sorted(called_funcs))
-                # 同时 import *：被测模块的模块级符号（如 sqlparse / T / recurse）
-                # 常被生成用例直接引用，仅按调用名导入会导致 NameError
+            # 只显式导入被测模块真正定义的名字：生成代码里的 set()/list()/len()
+            # 是内置函数，测试文件内的辅助函数也不在目标模块里，导入会直接 ImportError。
+            defined = _module_level_names(target_file)
+            named_funcs = sorted(called_funcs & defined)
+            # 同时 import *：被测模块的模块级符号（如 sqlparse / T / recurse）
+            # 常被生成用例直接引用，仅按调用名导入会导致 NameError
+            import_line = f"from {target_name} import *  # noqa: F401,F403"
+            if named_funcs:
                 import_line = (
-                    f"from {target_name} import {named}\n"
-                    f"from {target_name} import *  # noqa: F401,F403"
+                    f"from {target_name} import {', '.join(named_funcs)}\n" + import_line
                 )
-                return import_line + "\n" + test_code
+            return import_line + "\n" + test_code
         except SyntaxError:
             # 测试代码本身语法错（LLM 生成失败），走兜底 import
             pass
@@ -463,9 +493,13 @@ class CoverageAnalyzer:
         target_file: str,
         test_file: str,
         tmp_dir: str,
+        line_range: tuple[int, int] | None = None,
     ) -> CoverageAnalysisResult:
         """
         在临时目录下跑 pytest + coverage，计算覆盖率并映射分支。
+
+        line_range 不为空时只统计该行区间（含端点）内的有效行与分支，
+        用于 Pynguin 等「整模块输入、单方法评估」的基线口径对齐。
 
         覆盖异常会向上抛出（不吞错误），由调用方决定是否降级处理。
         """
@@ -517,6 +551,11 @@ class CoverageAnalyzer:
                         continue
                 all_line_numbers.add(i)
 
+            # 整模块输入时只保留目标方法的行区间，与单方法口径对齐
+            if line_range is not None:
+                lo, hi = line_range
+                all_line_numbers = {n for n in all_line_numbers if lo <= n <= hi}
+
             covered_line_count = len(covered_lines_set & all_line_numbers)
             uncovered_lines = sorted(all_line_numbers - covered_lines_set)
             line_coverage_rate = (
@@ -527,6 +566,10 @@ class CoverageAnalyzer:
             ext = BranchExtractor(target_code)
             branch_result = ext.extract()
             all_branches: list[BranchInfo] = branch_result.branches
+            # 分支同样按目标方法行区间过滤，避免整模块其余函数的分支进入分母
+            if line_range is not None:
+                lo, hi = line_range
+                all_branches = [b for b in all_branches if lo <= b.lineno <= hi]
             total_branches = len(all_branches)
             covered_branches_count = 0
             uncovered_branch_infos: list[BranchCoverageInfo] = []

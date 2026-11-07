@@ -74,9 +74,17 @@ class ManualTestLoader:
             return ManualTestResult(status="skipped", fail_reason="manual_test_dir_not_found")
 
         project_dir = self.root / str(project)
-        candidates = [project_dir / f"{method_name}.py"]
-        if class_name:
-            candidates.append(project_dir / f"{class_name}.{method_name}.py")
+        # 评测集用发行名（more-itertools），主流程按包名（more_itertools）查找，两种都兼容
+        alias = str(project).replace("-", "_") if "-" in str(project) else str(project).replace("_", "-")
+        project_dirs = [project_dir]
+        if alias != str(project):
+            project_dirs.append(self.root / alias)
+
+        candidates: list[Path] = []
+        for pdir in project_dirs:
+            candidates.append(pdir / f"{method_name}.py")
+            if class_name:
+                candidates.append(pdir / f"{class_name}.{method_name}.py")
 
         path = next((p for p in candidates if p.is_file()), None)
         if path is None:

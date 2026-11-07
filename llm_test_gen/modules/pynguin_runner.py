@@ -12,7 +12,9 @@ Pynguin 基线运行器（步骤 38，B3）
 
 from __future__ import annotations
 
+import ast
 import importlib.util
+import os
 import re
 import subprocess
 import sys
@@ -53,11 +55,13 @@ class PynguinRunner:
         self,
         output_dir: Optional[str | Path] = None,
         timeout_seconds: int = 300,
+        search_time: int = 60,
     ) -> None:
         """
         参数:
             output_dir: 输出根目录（相对路径按项目根解析）
             timeout_seconds: 单次生成超时（秒）
+            search_time: Pynguin 搜索时长（秒）；官方默认 600s，必须显式收敛
         """
         settings = get_settings()
         if output_dir is None:
@@ -66,6 +70,7 @@ class PynguinRunner:
             root = Path(output_dir)
             self.output_root = root if root.is_absolute() else settings.path.project_root / root
         self.timeout_seconds = int(timeout_seconds)
+        self.search_time = int(search_time)
 
     # --------------------------------------------------------
     # 可用性检测
@@ -79,6 +84,19 @@ class PynguinRunner:
             return False
 
     # --------------------------------------------------------
+    # 环境变量
+    # --------------------------------------------------------
+    @staticmethod
+    def _build_env() -> dict[str, str]:
+        """
+        Pynguin 启动前强制检查 PYNGUIN_DANGER_AWARE，
+        未设置会直接退出并返回 returncode=-1。
+        """
+        env = dict(os.environ)
+        env.setdefault("PYNGUIN_DANGER_AWARE", "1")
+        return env
+
+    # --------------------------------------------------------
     # 主入口
     # --------------------------------------------------------
     def generate(
@@ -86,27 +104,46 @@ class PynguinRunner:
         target_code: str,
         module_name: str = "target",
         seed: int = 42,
+        project_path: Optional[str | Path] = None,
+        module_qualname: Optional[str] = None,
     ) -> PynguinResult:
         """
         调用 Pynguin 生成测试。任何异常均转为结构化失败/跳过结果。
 
+        两种模式：
+        1. 临时模块模式（默认）：把 target_code 写入临时目录，适合自包含的小函数；
+        2. 真实项目模式（project_path 非空）：直接在项目根上分析真实模块，
+           避免大项目因缺少依赖上下文而分析失败，是 B3 的推荐用法。
+
         参数:
-            target_code: 被测方法源码（写入临时模块文件）
+            target_code: 被测方法源码（仅临时模块模式使用）
             module_name: 临时模块名（Pynguin --module-name）
             seed: 随机种子
+            project_path: 真实项目根目录；提供时走真实项目模式
+            module_qualname: 真实模块的限定名，如 sqlparse.engine.grouping
         """
         # 未安装：优雅降级，不写任何临时文件
         if not self.is_available():
             logger.info("Pynguin 未安装，B3 记为 skipped")
             return PynguinResult(status="skipped", fail_reason="pynguin_not_installed")
 
-        work_dir = Path(tempfile.mkdtemp(prefix="pynguin_src_"))
-        out_dir = self.output_root / f"{safe_filename(module_name)}_{uuid.uuid4().hex[:8]}"
-        module_file = work_dir / f"{module_name}.py"
+        real_project = project_path is not None
+        if real_project:
+            work_dir = Path(project_path).resolve()
+            pynguin_module = module_qualname or module_name
+            temp_dir: Optional[Path] = None
+        else:
+            temp_dir = Path(tempfile.mkdtemp(prefix="pynguin_src_"))
+            work_dir = temp_dir
+            pynguin_module = module_name
+        out_dir = self.output_root / f"{safe_filename(pynguin_module.replace('.', '_'))}_{uuid.uuid4().hex[:8]}"
         command: list[str] = []
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
-            module_file.write_text(target_code.strip() + "\n", encoding="utf-8")
+            if not real_project:
+                (work_dir / f"{pynguin_module}.py").write_text(
+                    target_code.strip() + "\n", encoding="utf-8"
+                )
             command = [
                 sys.executable,
                 "-m",
@@ -114,11 +151,13 @@ class PynguinRunner:
                 "--project-path",
                 str(work_dir),
                 "--module-name",
-                module_name,
+                pynguin_module,
                 "--output-path",
                 str(out_dir),
                 "--seed",
                 str(seed),
+                "--maximum-search-time",
+                str(self.search_time),
             ]
             proc = subprocess.run(
                 command,
@@ -126,6 +165,7 @@ class PynguinRunner:
                 capture_output=True,
                 text=True,
                 timeout=self.timeout_seconds,
+                env=self._build_env(),
             )
             if proc.returncode != 0:
                 detail = (proc.stderr or proc.stdout or "").strip().splitlines()
@@ -150,7 +190,7 @@ class PynguinRunner:
             code = generated[0].read_text(encoding="utf-8")
             return PynguinResult(
                 status="success",
-                test_code=self._adapt_pynguin_code(code, module_name),
+                test_code=self._adapt_pynguin_code(code, pynguin_module),
                 output_dir=str(out_dir),
                 command=command,
             )
@@ -171,13 +211,14 @@ class PynguinRunner:
                 command=command,
             )
         finally:
-            # 临时源码目录可安全清理；正式输出目录保留供追溯
-            try:
-                for path in sorted(work_dir.glob("*"), reverse=True):
-                    path.unlink()
-                work_dir.rmdir()
-            except OSError:
-                pass
+            # 只清理自己创建的临时源码目录；真实项目目录绝不能动
+            if temp_dir is not None:
+                try:
+                    for path in sorted(temp_dir.glob("*"), reverse=True):
+                        path.unlink()
+                    temp_dir.rmdir()
+                except OSError:
+                    pass
 
     # --------------------------------------------------------
     # 统一 schema 转换
@@ -187,25 +228,78 @@ class PynguinRunner:
         """
         将 Pynguin 测试代码适配到本项目的拼接式执行方式。
 
-        TestRunner 会把被测源码与测试代码拼接到同一文件，
-        因此删除 `from <module> import *` / `import <module>`，
-        并把 `module.func()` 形式改写为 `func()`。
+        TestRunner 会把被测源码与测试代码拼接到同一文件，因此需要：
+        - 删除 `from <module> import *` / `import <module>`
+        - 删除 `alias = sys.modules["<module>"]`（Pynguin 0.4x 的写法）
+        - 把 `module.func()` / `alias.func()` 改写成 `func()`
         """
         text = code
-        text = re.sub(
-            rf"^\s*from\s+{re.escape(module_name)}\s+import\s+\*\s*$",
-            "",
+        qual = re.escape(module_name)
+
+        # Pynguin 0.4x：把模块对象存到局部别名，再通过别名调用
+        alias_match = re.search(
+            rf"^\s*(\w+)\s*=\s*sys\.modules\[\s*['\"]{qual}['\"]\s*\]\s*$",
             text,
             flags=re.MULTILINE,
         )
-        text = re.sub(
-            rf"^\s*import\s+{re.escape(module_name)}\s*$",
-            "",
-            text,
-            flags=re.MULTILINE,
-        )
-        text = re.sub(rf"\b{re.escape(module_name)}\.", "", text)
+        alias = alias_match.group(1) if alias_match else ""
+        if alias_match:
+            text = text.replace(alias_match.group(0), "")
+
+        text = re.sub(rf"^\s*from\s+{qual}\s+import\s+\*\s*$", "", text, flags=re.MULTILINE)
+        text = re.sub(rf"^\s*import\s+{qual}\s*$", "", text, flags=re.MULTILINE)
+        if alias:
+            text = re.sub(rf"\b{re.escape(alias)}\.", "", text)
+        text = re.sub(rf"\b{qual}\.", "", text)
         return text.strip()
+
+    @staticmethod
+    def select_tests_for_method(code: str, method_name: str) -> str:
+        """
+        只保留调用了目标方法的测试函数。
+
+        Pynguin 以模块为单位生成测试，而评测集是方法级；
+        若把整个模块的测试都拿来跑，其它函数的失败会污染 ER。
+        返回空串表示 Pynguin 本轮没有覆盖到该目标方法。
+        """
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            return code
+        lines = code.splitlines(keepends=True)
+
+        def node_text(node: ast.AST) -> str:
+            start = getattr(node, "lineno", 1)
+            for deco in getattr(node, "decorator_list", []):
+                start = min(start, deco.lineno)
+            end = getattr(node, "end_lineno", start)
+            return "".join(lines[start - 1 : end])
+
+        kept: set[int] = set()
+        for node in tree.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if not node.name.startswith("test"):
+                continue
+            for call in ast.walk(node):
+                if not isinstance(call, ast.Call):
+                    continue
+                func = call.func
+                name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+                if name == method_name:
+                    kept.add(id(node))
+                    break
+
+        if not kept:
+            return ""
+
+        segments: list[str] = []
+        for node in tree.body:
+            is_test_func = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test")
+            if is_test_func and id(node) not in kept:
+                continue
+            segments.append(node_text(node))
+        return "".join(segments).strip()
 
 
 __all__ = ["PynguinResult", "PynguinRunner"]

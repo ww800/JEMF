@@ -53,12 +53,18 @@ class EvalOutcome:
 # ============================================================
 # 2. 有效行口径（与 CoverageAnalyzer 完全一致）
 # ============================================================
-def valid_line_numbers(target_code: str) -> set[int]:
+def valid_line_numbers(
+    target_code: str,
+    line_range: tuple[int, int] | None = None,
+) -> set[int]:
     """
     返回被测代码的有效行号集合（剔除空行、注释行与纯三引号行）。
 
     与 CoverageAnalyzer._run_coverage_analysis 内部口径保持一致，
     保证 SC / 覆盖行集 / 联合筛选分母在八组配置中同口径。
+
+    line_range 不为空时只返回该区间内的行号（含端点），
+    用于 Pynguin 这类「整模块输入、单方法评估」的基线口径对齐。
     """
     all_lines: set[int] = set()
     for index, line in enumerate(target_code.strip().split("\n"), 1):
@@ -71,6 +77,9 @@ def valid_line_numbers(target_code: str) -> set[int]:
         if stripped in ('"""', "'''"):
             continue
         all_lines.add(index)
+    if line_range is not None:
+        lo, hi = line_range
+        all_lines = {n for n in all_lines if lo <= n <= hi}
     return all_lines
 
 
@@ -161,6 +170,7 @@ class MetricEvaluator:
         token_cost: int = 0,
         hallucination_rate: float = 0.0,
         covered_lines_override: Optional[Collection[int]] = None,
+        line_range: Optional[tuple[int, int]] = None,
     ) -> EvalOutcome:
         """
         执行测试并计算统一指标。
@@ -174,12 +184,13 @@ class MetricEvaluator:
             token_cost: 本轮 token 消耗
             hallucination_rate: 主流程测量的 HR
             covered_lines_override: 候选测试的已覆盖行集（联合筛选候选评估用）
+            line_range: 只统计该行区间的覆盖与分支（整模块输入时对齐单方法口径）
         """
         # ---- 可选缓存：相同 target/test/种子/变异体池只评估一次 ----
         cache_key: Optional[str] = None
         if compute_mutation and self.cache is not None:
             cache_key = self._cache_key(
-                target_code, test_code, mutants, seed, covered_lines_override
+                target_code, test_code, mutants, seed, covered_lines_override, line_range
             )
             cached = self.cache.get(cache_key)
             if cached is not None:
@@ -215,11 +226,11 @@ class MetricEvaluator:
         analysis_code = effective_code if valid_oracle else test_code
         if analysis_code.strip() and self.coverage is not None:
             try:
-                coverage_result = self.coverage.analyze(target_code, analysis_code)
+                coverage_result = self.coverage.analyze(target_code, analysis_code, line_range=line_range)
             except Exception as exc:  # noqa: BLE001 - 覆盖率失败不应中断整批实验
                 logger.warning("覆盖率分析失败: %s", exc)
 
-        all_valid = valid_line_numbers(target_code)
+        all_valid = valid_line_numbers(target_code, line_range)
         uncovered: set[int] = set()
         if coverage_result is not None:
             uncovered = {int(line) for line in coverage_result.uncovered_lines}
@@ -298,6 +309,7 @@ class MetricEvaluator:
         mutants: Optional[list[MutationInfo]],
         seed: Optional[int],
         covered_lines_override: Optional[Collection[int]],
+        line_range: Optional[tuple[int, int]] = None,
     ) -> str:
         signature = ",".join(sorted(str(m.mutant_id) for m in (mutants or [])))
         override = ",".join(
@@ -310,6 +322,7 @@ class MetricEvaluator:
                 str(seed),
                 signature,
                 override,
+                f"{line_range}",
             ]
         )
         return hashlib.sha1(payload.encode("utf-8")).hexdigest()
@@ -323,6 +336,7 @@ class MetricEvaluator:
         candidate_code: str,
         mutants: Optional[list[MutationInfo]] = None,
         seed: Optional[int] = None,
+        line_range: Optional[tuple[int, int]] = None,
     ) -> tuple[set[int], set[str]]:
         """返回候选测试的 (覆盖行集, 杀死变异体集)"""
         outcome = self.evaluate(
@@ -331,6 +345,7 @@ class MetricEvaluator:
             mutants=mutants,
             seed=seed,
             compute_mutation=True,
+            line_range=line_range,
         )
         return set(outcome.metrics["covered_lines"]), set(outcome.killed_mutants)
 

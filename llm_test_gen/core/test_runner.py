@@ -68,6 +68,7 @@ class TestRunResult:
     passed_count: int = 0
     failed_count: int = 0
     errors_count: int = 0
+    xfailed_count: int = 0
     failures: list[TestCaseFailure] = field(default_factory=list)
     raw_output: str = ""
     raw_stderr: str = ""
@@ -81,6 +82,7 @@ class TestRunResult:
             "passed_count": self.passed_count,
             "failed_count": self.failed_count,
             "errors_count": self.errors_count,
+            "xfailed_count": self.xfailed_count,
             "failures": [
                 {
                     "test_name": f.test_name,
@@ -241,15 +243,22 @@ class TestRunner:
         summary_pattern = r"(\d+)\s+passed"
         failed_pattern = r"(\d+)\s+failed"
         error_pattern = r"(\d+)\s+errors?"
+        xfailed_pattern = r"(\d+)\s+xfailed"
 
         passed_match = re.search(summary_pattern, stdout)
         failed_match = re.search(failed_pattern, stdout)
         error_match = re.search(error_pattern, stdout)
+        xfailed_match = re.search(xfailed_pattern, stdout)
 
         result.passed_count = int(passed_match.group(1)) if passed_match else 0
         result.failed_count = int(failed_match.group(1)) if failed_match else 0
         result.errors_count = int(error_match.group(1)) if error_match else 0
-        result.total = result.passed_count + result.failed_count + result.errors_count
+        # Pynguin 会把随机输入导致的预期异常标成 xfail；这些用例确实被执行了，
+        # 不计入总数会让「全部 xfail」被误判为 0 用例（B3 会整组变成 failed）
+        result.xfailed_count = int(xfailed_match.group(1)) if xfailed_match else 0
+        result.total = (
+            result.passed_count + result.failed_count + result.errors_count + result.xfailed_count
+        )
         result.passed = (
             return_code == 0
             and result.failed_count == 0

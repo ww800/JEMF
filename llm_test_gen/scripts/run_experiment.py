@@ -119,6 +119,9 @@ class SampleTask:
         self.sample_id = sample_id
         self.sample = sample
         self.target_code = target_code
+        # Pynguin 需要整模块上下文；这两项只在该配置下使用
+        self.module_code = ""
+        self.method_range: tuple[int, int] | None = None
 
 
 def _resolve_file(raw: str, base: Path) -> Path:
@@ -167,7 +170,7 @@ def load_tasks(args: argparse.Namespace) -> list[SampleTask]:
 
 def materialize_task(task: SampleTask) -> None:
     """提取方法源码并补齐 SampleRecord"""
-    from scripts.run_baseline import extract_method_source
+    from scripts.run_baseline import extract_method_source, extract_module_source
 
     if not task.target_file.exists():
         raise FileNotFoundError(f"被测文件不存在: {task.target_file}")
@@ -180,6 +183,8 @@ def materialize_task(task: SampleTask) -> None:
         sample.sample_id = task.sample_id
     task.sample = sample
     task.target_code = target_code
+    # B3 使用整模块源码；提前算好，避免每个配置重复解析
+    task.module_code, task.method_range = extract_module_source(task.target_file, task.method)
 
 
 # ============================================================
@@ -349,8 +354,12 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                     continue
 
                 try:
+                    # B3（Pynguin）以整模块为输入，其余配置以单方法为输入
+                    use_module = profile.source == "pynguin"
                     pipeline = Pipeline(
-                        target_code=task.target_code,
+                        target_code=(
+                            task.module_code or task.target_code
+                        ) if use_module else task.target_code,
                         sample=task.sample,
                         config_name=config_name,
                         seed=seed,
@@ -359,6 +368,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                         run_id=run_id,
                         force=args.force,
                         target_file=task.target_file,
+                        method_line_range=task.method_range if use_module else None,
                     )
                     result = pipeline.run()
                     rows.append(_row_from_result(config_name, seed, task, result))
