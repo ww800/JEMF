@@ -49,6 +49,15 @@ DEFAULT_TEMPERATURE: float = 0.2
 
 
 # ============================================================
+# 3.1 联合筛选默认参数（步骤30～32，论文 2.5 节口径）
+# ============================================================
+# 目标函数：max α·|∪cov|/|L| + (1−α)·|∪kill|/|M| − β·Σci·xi/Σci
+JOINT_SELECTION_ALPHA: float = 0.4     # 覆盖率权重
+JOINT_SELECTION_BETA: float = 0.1      # 成本惩罚系数
+JOINT_SELECTION_MAX_TESTS: int = 30    # 用例数上限（贪心终止条件之一）
+
+
+# ============================================================
 # 4. 变异测试算子枚举（对齐 mutmut 标准，自研 AST 实现）
 # ============================================================
 class MutationOperator(str, Enum):
@@ -136,6 +145,9 @@ __all__ = [
     "MAX_TOKEN_BUDGET",
     "RANDOM_SEEDS",
     "DEFAULT_TEMPERATURE",
+    "JOINT_SELECTION_ALPHA",
+    "JOINT_SELECTION_BETA",
+    "JOINT_SELECTION_MAX_TESTS",
     # 变异测试算子枚举
     "MutationOperator",
     # 幻觉过滤规则枚举

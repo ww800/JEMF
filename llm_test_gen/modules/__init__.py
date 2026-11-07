@@ -5,9 +5,8 @@
 - llm_client:       模型接入抽象层（OpenAI 兼容，适配 Ollama / 商用 API）
 - prompt_builder:   初始提示词构造
 - feedback_builder: 执行反馈/修复提示词构造
-
-其余模块（code_parser / executor / mutator / hallucination_filter /
-selector）为后续阶段预留，待实现后在此统一暴露。
+- hallucination_filter: 六级幻觉过滤（步骤25～29）
+- selector:           覆盖—变异—规模联合筛选（步骤30～32）
 """
 
 from .llm_client import (
@@ -24,6 +23,22 @@ from .executor import CoverageAnalyzer, ExecutionFeedbackGenerator
 from .mutator import Mutator
 from .mutation_tester import MutationTester
 from .mutation_feedback import MutationFeedbackGenerator
+from .hallucination_filter import (
+    FilterResult,
+    FilterStats,
+    FlaggedTest,
+    HallucinationFilter,
+    RemovedTest,
+    TestCaseInfo,
+)
+from .selector import (
+    CandidateTest,
+    GreedyStep,
+    JointSelector,
+    SelectionComparison,
+    SelectionResult,
+    compare,
+)
 
 __all__ = [
     "BaseLLMClient",
@@ -39,4 +54,16 @@ __all__ = [
     "Mutator",
     "MutationTester",
     "MutationFeedbackGenerator",
+    "HallucinationFilter",
+    "FilterResult",
+    "FilterStats",
+    "FlaggedTest",
+    "RemovedTest",
+    "TestCaseInfo",
+    "JointSelector",
+    "CandidateTest",
+    "GreedyStep",
+    "SelectionResult",
+    "SelectionComparison",
+    "compare",
 ]

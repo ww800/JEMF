@@ -35,10 +35,26 @@ LOG_DIR=outputs/logs
 LLM_CACHE_DIR=outputs/cache
 RUNS_DIR=outputs/runs
 
-# 过滤配置
+# 过滤配置（六级规则各自独立开关，便于消融实验）
 FILTER_ENABLE_HALLUCINATION=true
+FILTER_RULE1_ENABLED=true
+FILTER_RULE2_ENABLED=true
+FILTER_RULE3_ENABLED=true
+FILTER_RULE4_ENABLED=true
+FILTER_RULE5_ENABLED=true
+FILTER_RULE6_ENABLED=true
+FILTER_H2_ACTION=flag
+FILTER_CHECK_FICTIONAL_PATHS=true
+FILTER_URL_ALLOW_LOCALHOST=true
 FILTER_REDUNDANCY_THRESHOLD=0.8
 FILTER_ASSERTION_VALIDITY_CHECK=true
+
+# 联合筛选配置（步骤30～32）
+SELECT_ENABLE=true
+SELECT_ALPHA=0.4
+SELECT_BETA=0.1
+SELECT_BUDGET_TOKENS=8000
+SELECT_MAX_TESTS=30
 -----------------------------------------
 """
 
@@ -63,6 +79,9 @@ from config.constants import (
     MAX_TOKEN_BUDGET,
     RANDOM_SEEDS,
     DEFAULT_TEMPERATURE,
+    JOINT_SELECTION_ALPHA,
+    JOINT_SELECTION_BETA,
+    JOINT_SELECTION_MAX_TESTS,
     HallucinationRule,
 )
 
@@ -173,6 +192,26 @@ class FilterConfig(BaseModel):
         default_factory=lambda: list(HallucinationRule),
         description="启用的幻觉过滤规则列表（默认全部 6 条）",
     )
+    # ---- 六条规则各自独立开关（步骤25～29，支持单规则消融） ----
+    rule1_enabled: bool = Field(default=True, description="规则1：标识符存在性幻觉（H1）")
+    rule2_enabled: bool = Field(default=True, description="规则2：断言有效性幻觉（H2）")
+    rule3_enabled: bool = Field(default=True, description="规则3：用例冗余重复幻觉（H3）")
+    rule4_enabled: bool = Field(default=True, description="规则4：非法依赖导入幻觉（H1 扩展）")
+    rule5_enabled: bool = Field(default=True, description="规则5：异常类型错配幻觉（H2 扩展）")
+    rule6_enabled: bool = Field(default=True, description="规则6：虚构资源引用幻觉（H1 扩展）")
+    # ---- H2 处理动作（步骤29：默认打标记回流，可选 drop 供消融） ----
+    h2_action: str = Field(
+        default="flag",
+        description="H2 家族处理动作：flag（打'待补强'标记并回流变异通道）/ drop（直接剔除）",
+    )
+    check_fictional_paths: bool = Field(
+        default=True,
+        description="规则6 是否实际校验运行环境中路径是否存在（无文件系统访问的环境可关闭）",
+    )
+    fictional_url_allow_localhost: bool = Field(
+        default=True,
+        description="规则6 是否放行 localhost/127.0.0.1 等本地服务 URL（默认放行）",
+    )
     redundancy_similarity_threshold: float = Field(
         default=0.8,
         ge=0.0,
@@ -181,7 +220,41 @@ class FilterConfig(BaseModel):
     )
     assertion_validity_check: bool = Field(
         default=True,
-        description="是否执行断言有效性检查",
+        description="是否执行断言有效性检查（同时作为规则2的二级开关）",
+    )
+
+
+# ============================================================
+# 3.1 联合筛选配置（步骤30～32，论文 2.5 节）
+# ============================================================
+class SelectionConfig(BaseModel):
+    """覆盖—变异—规模联合筛选参数"""
+
+    enable_joint_selection: bool = Field(
+        default=True,
+        description="是否启用联合筛选",
+    )
+    alpha: float = Field(
+        default=JOINT_SELECTION_ALPHA,
+        ge=0.0,
+        le=1.0,
+        description="覆盖率权重 α（默认 0.4，4.5 节敏感性实验可扫描）",
+    )
+    beta: float = Field(
+        default=JOINT_SELECTION_BETA,
+        ge=0.0,
+        le=1.0,
+        description="成本惩罚系数 β（默认 0.1）",
+    )
+    budget_tokens: int = Field(
+        default=MAX_TOKEN_BUDGET,
+        gt=0,
+        description="筛选 Token 预算 B（默认复用单方法预算 8000）",
+    )
+    max_tests: int = Field(
+        default=JOINT_SELECTION_MAX_TESTS,
+        gt=0,
+        description="最终用例数上限（贪心终止条件之一）",
     )
 
 
@@ -226,6 +299,7 @@ class Settings(BaseModel):
     model: ModelConfig = Field(default_factory=ModelConfig)
     iteration: IterationConfig = Field(default_factory=IterationConfig)
     filter: FilterConfig = Field(default_factory=FilterConfig)
+    selection: SelectionConfig = Field(default_factory=SelectionConfig)
     path: PathConfig = Field(default_factory=PathConfig)
 
 
@@ -260,8 +334,24 @@ def get_settings() -> Settings:
         ),
         filter=FilterConfig(
             enable_hallucination_filter=_env_bool("FILTER_ENABLE_HALLUCINATION", True),
+            rule1_enabled=_env_bool("FILTER_RULE1_ENABLED", True),
+            rule2_enabled=_env_bool("FILTER_RULE2_ENABLED", True),
+            rule3_enabled=_env_bool("FILTER_RULE3_ENABLED", True),
+            rule4_enabled=_env_bool("FILTER_RULE4_ENABLED", True),
+            rule5_enabled=_env_bool("FILTER_RULE5_ENABLED", True),
+            rule6_enabled=_env_bool("FILTER_RULE6_ENABLED", True),
+            h2_action=_env_str("FILTER_H2_ACTION", "flag"),
+            check_fictional_paths=_env_bool("FILTER_CHECK_FICTIONAL_PATHS", True),
+            fictional_url_allow_localhost=_env_bool("FILTER_URL_ALLOW_LOCALHOST", True),
             redundancy_similarity_threshold=_env_float("FILTER_REDUNDANCY_THRESHOLD", 0.8),
             assertion_validity_check=_env_bool("FILTER_ASSERTION_VALIDITY_CHECK", True),
+        ),
+        selection=SelectionConfig(
+            enable_joint_selection=_env_bool("SELECT_ENABLE", True),
+            alpha=_env_float("SELECT_ALPHA", JOINT_SELECTION_ALPHA),
+            beta=_env_float("SELECT_BETA", JOINT_SELECTION_BETA),
+            budget_tokens=_env_int("SELECT_BUDGET_TOKENS", MAX_TOKEN_BUDGET),
+            max_tests=_env_int("SELECT_MAX_TESTS", JOINT_SELECTION_MAX_TESTS),
         ),
         path=PathConfig(
             logs_dir=_env_path("LOG_DIR", LOGS_DIR),
@@ -352,8 +442,24 @@ def print_config() -> None:
     print("\n[过滤配置]")
     print(f"  hallucination_filter:  {settings.filter.enable_hallucination_filter}")
     print(f"  rules_enabled:         {[r.value for r in settings.filter.hallucination_rules_enabled]}")
+    print(
+        "  rule_switches:         "
+        f"r1={settings.filter.rule1_enabled} r2={settings.filter.rule2_enabled} "
+        f"r3={settings.filter.rule3_enabled} r4={settings.filter.rule4_enabled} "
+        f"r5={settings.filter.rule5_enabled} r6={settings.filter.rule6_enabled}"
+    )
+    print(f"  h2_action:             {settings.filter.h2_action}")
+    print(f"  check_fictional_paths: {settings.filter.check_fictional_paths}")
+    print(f"  url_allow_localhost:   {settings.filter.fictional_url_allow_localhost}")
     print(f"  redundancy_threshold:  {settings.filter.redundancy_similarity_threshold}")
     print(f"  assertion_check:       {settings.filter.assertion_validity_check}")
+
+    print("\n[联合筛选配置]")
+    print(f"  enable:                {settings.selection.enable_joint_selection}")
+    print(f"  alpha:                 {settings.selection.alpha}")
+    print(f"  beta:                  {settings.selection.beta}")
+    print(f"  budget_tokens:         {settings.selection.budget_tokens}")
+    print(f"  max_tests:             {settings.selection.max_tests}")
 
     print("\n[路径配置]")
     print(f"  project_root:          {settings.path.project_root}")
