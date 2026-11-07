@@ -26,6 +26,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from config.config import get_settings
+from config.profiles import get_profile
 from core.mutation_loop import MutationLoop
 from core.execution_loop import ExecutionLoop
 from core.recorder import Recorder
@@ -161,7 +162,15 @@ def main() -> int:
     target_code, sample = extract_method_source(target_file, args.method)
 
     recorder = Recorder()
-    run_id = args.run_id or recorder.build_run_id(args.config, seed)
+    run_id = args.run_id or recorder.build_run_id(
+        args.config,
+        seed,
+        model_name=(
+            settings.model.model_name
+            if get_profile(args.config).source == "llm"
+            else None
+        ),
+    )
     recorder.ensure_run(run_id)
 
     # 断点续跑判断
@@ -227,6 +236,11 @@ def main() -> int:
         started_at=started_at,
         finished_at=timestamp("%Y-%m-%dT%H:%M:%S"),
         status=result["status"],
+        model_name=(
+            settings.model.model_name
+            if get_profile(args.config).source == "llm"
+            else ""
+        ),
     )
     recorder.save_run_record(run_record)
     recorder.mark_done(run_id, sample.sample_id, args.config)

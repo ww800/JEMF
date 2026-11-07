@@ -144,7 +144,13 @@ class Pipeline:
         self.force = bool(force)
 
         self.recorder = recorder or Recorder()
-        self.run_id = run_id or self.recorder.build_run_id(self.config_name, self.seed)
+        self.run_id = run_id or self.recorder.build_run_id(
+            self.config_name,
+            self.seed,
+            model_name=(
+                self.settings.model.model_name if self.profile.source == "llm" else None
+            ),
+        )
         self.recorder.ensure_run(
             self.run_id,
             config_snapshot={
@@ -1071,6 +1077,9 @@ class Pipeline:
             status=result.status,
             approx_sota=self.profile.approx_sota,
             prompt_mode=self.profile.prompt_mode,
+            model_name=(
+                self.settings.model.model_name if self.profile.source == "llm" else ""
+            ),
         )
         self.recorder.save_run_record(
             run, filename=f"samples/{safe_filename(self.sample.sample_id)}.json"

@@ -43,17 +43,31 @@ class Recorder:
     # 1. 运行标识与目录
     # --------------------------------------------------------
     @staticmethod
-    def build_run_id(config_name: str, seed: int, date: str | None = None) -> str:
+    def build_run_id(
+        config_name: str,
+        seed: int,
+        date: str | None = None,
+        model_name: str | None = None,
+    ) -> str:
         """
-        生成 run_id：日期_配置名_种子。
+        生成 run_id：日期_配置名_种子[_模型标识]。
 
         参数:
             config_name: 实验配置名（如 B5 / B6）
             seed: 随机种子
             date: 日期字符串，默认当天（YYYY-MM-DD）
+            model_name: 模型名；提供时追加模型标识，避免换基座后
+                同一 config+seed 被断点续跑误判为"已完成"而跳过
+
+        说明:
+            不传 model_name 时保持旧格式（日期_配置_种子），
+            仅供不依赖模型的 B3/B4 与离线验证脚本使用。
         """
         day = date or datetime.now().strftime("%Y-%m-%d")
-        return f"{day}_{safe_filename(config_name)}_{seed}"
+        base = f"{day}_{safe_filename(config_name)}_{seed}"
+        if model_name:
+            return f"{base}_{safe_filename(model_name)}"
+        return base
 
     def get_run_dir(self, run_id: str) -> Path:
         """返回运行目录（不创建）"""

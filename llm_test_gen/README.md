@@ -2,7 +2,7 @@
 
 基于大模型反馈闭环的 Python 单元测试自动生成与评估工具：自动生成测试 → 执行验证 → 双通道反馈精化（执行反馈 / 变异反馈）→ 幻觉过滤 → 覆盖—变异—规模联合筛选。
 
-项目按《实验步骤_最终版》的 **67 步**流程推进，当前已完成 **步骤 1～42**（阶段一、二、三），8 组基线 B1～B8 可在统一入口下运行。
+项目按《实验步骤_最终版》的 **67 步**流程推进，当前已完成 **步骤 1～47**（阶段一、二、三、四）：8 组基线 B1～B8 可在统一入口下运行，评测集已基于 6 个真实开源项目构建（120 主选 + 18 备用）。
 
 ## 完成度总览
 
@@ -11,7 +11,7 @@
 | 一　基础设施与最小闭环 | 1～8 | ✅ 完成 |
 | 二　核心能力模块 | 9～32 | ✅ 完成（解析 9-11 / Prompt 12-14 / 执行反馈 15-19 / 变异反馈 20-24 / 幻觉过滤 25-29 / 联合筛选 30-32） |
 | 三　流程整合与 8 组基线 | 33～42 | ✅ 完成（主流程状态机 + R1～R4 路由 + B1～B8 + 统一编排入口） |
-| 四　评测集构建 | 43～47 | 🚧 待实现 |
+| 四　评测集构建 | 43～47 | ✅ 完成（项目初选 → 可行性验证 → 方法提取 → 分层抽样 120 → 真值标注草案） |
 | 五　全量实验与统计 | 48～55 | 🚧 待实现 |
 | 六　消融与交叉验证 | 56～61 | 🚧 待实现 |
 | 七　成果输出与合规 | 62～67 | 🚧 待实现 |
@@ -43,6 +43,11 @@
 | 19 | **8 组基线 B1～B8**（同一 profile 表驱动） | 36～40 | `config/profiles.py` |
 | 20 | **统一实验编排入口**（批量 / 多种子 / 断点 / CSV） | 41 | `scripts/run_experiment.py` |
 | 21 | 阶段三离线验收（FakeLLM，5 方法 × 8 组） | 42 | `scripts/verify_phase3.py` |
+| 22 | **项目下载 / 校验 / 可行性验证**（sdist + sha256，备选替换） | 43～44 | `modules/project_registry.py` |
+| 23 | **公开方法批量提取与打标**（loc / cc / 等级 / 功能类型） | 45 | `modules/project_scanner.py` |
+| 24 | **分层抽样 + 失败余量**（30/50/20，项目配额，120 或 500 可切换） | 46 | `modules/dataset_builder.py` |
+| 25 | **真值标注草案 + 20% 分层复核** | 47 | `modules/ground_truth.py` |
+| 26 | 评测集构建统一入口（`--mode smoke/full`、`--target-size`、`--offline`） | 43～47 | `scripts/build_dataset.py` |
 
 ## 项目结构（五层架构）
 
@@ -54,7 +59,8 @@ llm_test_gen/
 │   ├── config.py                 # ✅ Pydantic Settings（模型/迭代/过滤/筛选/路径）
 │   ├── constants.py              # ✅ 常量、变异算子、幻觉规则、默认阈值
 │   ├── template_config.py        # ✅ 步骤14：约束/阈值/话术/开关集中配置
-│   └── profiles.py               # ✅ 步骤33-42：B1～B8 唯一配置表 + 统一择优权重
+│   ├── profiles.py               # ✅ 步骤33-42：B1～B8 唯一配置表 + 统一择优权重
+│   └── dataset.py                # ✅ 步骤43-47：候选项目表 + DATASET_* 开关
 │
 ├── core/                         # 核心流程层
 │   ├── test_runner.py            # ✅ pytest 封装与结果解析（subprocess）
@@ -85,7 +91,11 @@ llm_test_gen/
 │   ├── hallucination_filter.py   # ✅ 步骤25-29：H1～H4 + 六级规则
 │   ├── selector.py               # ✅ 步骤30-32：联合筛选
 │   ├── pynguin_runner.py         # ✅ 步骤38：B3 Pynguin 生成与结果转换
-│   └── manual_test_loader.py     # ✅ 步骤39：B4 人工测试加载
+│   ├── manual_test_loader.py     # ✅ 步骤39：B4 人工测试加载
+│   ├── project_registry.py       # ✅ 步骤43-44：sdist 下载 / 解压 / sha256 / 可行性验证
+│   ├── project_scanner.py        # ✅ 步骤45：公开方法提取与复杂度打标
+│   ├── dataset_builder.py        # ✅ 步骤46：分层抽样 + 项目配额 + 失败余量
+│   └── ground_truth.py           # ✅ 步骤47：标注草案与 20% 复核样本
 │
 ├── utils/
 │   ├── logger.py                 # ✅ 步骤8：统一日志（控制台 + 文件）
@@ -94,13 +104,16 @@ llm_test_gen/
 ├── scripts/
 │   ├── run_baseline.py           # ✅ B5 / B6 单独运行入口
 │   ├── run_experiment.py         # ✅ 步骤41：B1～B8 统一编排入口
+│   ├── build_dataset.py          # ✅ 步骤43-47：评测集构建统一入口
 │   ├── verify_phase3.py          # ✅ 步骤42：阶段三离线验收（FakeLLM）
+│   ├── verify_phase4.py          # ✅ 步骤43-47：阶段四离线验收
 │   ├── verify_modules_1_2.py     # ✅ 解析模块验收
 │   ├── verify_modules_3_4.py     # ✅ 执行 / 变异模块验收
 │   ├── verify_modules_5_6.py     # ✅ 过滤 / 筛选模块验收
 │   └── verify_steps_1_24.py      # ✅ 基础设施验收
 │
 ├── outputs/                      # 运行时生成，勿手动编辑
+│   ├── dataset/                  # 评测集产物（eval_set_*.csv / inventory / 标注 / manifest）
 │   ├── runs/                     # 每次实验的记录（records.jsonl / raw / .done）
 │   ├── cache/                    # LLM 原始响应缓存
 │   ├── logs/                     # 运行日志
@@ -140,9 +153,10 @@ python -m scripts.verify_modules_3_4      # 执行 / 变异模块
 python -m scripts.verify_modules_5_6      # 幻觉过滤 / 联合筛选
 python -m scripts.verify_steps_1_24       # 配置 / 记录 / 缓存 / 错误码 / 日志
 python -m scripts.verify_phase3           # 主流程 / 路由 / B1～B8 全流程
+python -m scripts.verify_phase4           # 评测集构建 / 分层抽样 / 标注 / 单方法 Pipeline
 ```
 
-五个脚本均为离线运行（不调 LLM、不联网），全部通过时退出码为 0。
+六个脚本均为离线运行（不调 LLM、不联网），全部通过时退出码为 0。
 
 > 注意：`verify_modules_3_4.py` 直接以脚本方式运行会因包路径报 `ModuleNotFoundError`，属于既有的 `sys.path` 问题，统一用 `python -m` 方式运行。
 
@@ -187,6 +201,49 @@ python -m scripts.run_baseline --config B6 --target-file path/to/module.py --met
 - `B6`：仅变异反馈闭环（最多 3 轮，连续 1 轮无提升即停）
 - 不传 `--test-file` 时需要真实 LLM API；传入则可离线复跑已有测试
 - 结果通过 `Recorder` 落盘，支持断点续跑
+
+### 构建评测集（步骤 43～47）
+
+一条命令完成"项目初选 → 可行性验证 → 方法提取 → 分层抽样 → 真值标注草案"，全过程**不调用模型、不消耗 Token**：
+
+```bash
+cd llm_test_gen
+
+python -m scripts.build_dataset --mode smoke                  # 内置玩具项目，1 个方法（验证链路）
+python -m scripts.build_dataset --mode full --target-size 120 # 真实 6 项目，120 主选 + 18 备用
+python -m scripts.build_dataset --mode full --target-size 500 # 扩到 500 个方法
+python -m scripts.build_dataset --mode full --offline         # 离线，只用本地已解压项目
+```
+
+产物（`outputs/dataset/`）：
+
+| 文件 | 内容 |
+|---|---|
+| `projects.json` | 6 个项目来源、版本、sha256、许可证、loc、自带测试状态 |
+| `inventory.csv` | 候选方法池（当前 797 条，目标 ≥200） |
+| `eval_set_{N}.csv` | 评测集：主选 N + 备用（`is_backup=true`），字段对齐 `SampleRecord` |
+| `annotation_draft.csv` | 真值标注草案（预期行为 / 边界条件 / 异常类型） |
+| `review_sample.csv` | 20% 分层复核样本 |
+| `manifest.json` | 项目 / 方法池 / 抽样分布 / 标注四段汇总与 `shortage` 记录 |
+
+当前真实产物：6 个项目（more-itertools、python-dateutil、sqlparse、pyparsing、click、packaging），候选池 797 条，`eval_set_120.csv` 共 138 行（主选 120 + 备用 18），主选分层 简单 36 / 中等 60 / 复杂 24，每项目 20 条。
+
+后续批量扩样只改开关，不改业务代码（`.env` 或命令行均可）：
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `DATASET_MODE` | `smoke` | `smoke` / `full` |
+| `DATASET_TARGET_SIZE` | `120` | 主选样本量（120 / 500 直接切换） |
+| `DATASET_SEED` | `42` | 分层抽样种子 |
+| `DATASET_SAMPLE_RATIO` | `1.15` | 失败余量放大比例（10%～20%） |
+| `DATASET_REVIEW_RATIO` | `0.2` | 标注复核比例 |
+| `DATASET_OFFLINE` | `false` | 只用本地已解压项目 |
+| `DATASET_PROJECT_ROOT` | `data/projects` | 项目源码目录 |
+| `DATASET_OUTPUT_DIR` | `outputs/dataset` | 产物目录 |
+| `DATASET_PYPI_INDEX` | 清华镜像 simple | sdist 下载源 |
+| `DATASET_INVENTORY_MIN` | `200` | 候选池下限 |
+
+> 项目来源说明：GitHub 在当前网络不可达，改用 **PyPI sdist（清华镜像）+ 固定版本 + sha256** 作为可复现锚点，清单中标注 `source=pypi_sdist`；论文复现说明需如实写明。
 
 ## 配置说明
 
@@ -512,14 +569,17 @@ evaluator = MetricEvaluator()      # 八组共用同一指标计算
 3. 规则 4 对"从被测模块导入符号"的语句放行，不做跨模块依赖分析。
 4. 规则 6 默认将 URL 判为虚构资源，仅放行 localhost / 127.0.0.1。
 5. 过滤节约率 ρ 目前按测试代码字符数粗估，非真实 Token 计量，接真实记账后可复算。
-6. B3（Pynguin）与 B4（人工测试）依赖外部环境或 `data/manual_tests/` 目录，缺失时只能得到 `skipped`，需在阶段四补齐数据后重跑。
+6. B3（Pynguin）与 B4（人工测试）依赖外部环境或 `data/manual_tests/` 目录，缺失时只能得到 `skipped`；阶段四已产出评测集，但 `data/manual_tests/` 仍需按样本补充后才能跑 B4。
 7. `verify_phase3.py` 为控制离线耗时，把每个玩具方法的变异体缩为 1 个并下调轮次上限；该缩减对八组完全一致，不影响同口径，但其数值不能用作论文结论。
 8. 路由的"存活变异体位于已覆盖行"依赖变异结果中的行号文本；若变异器改变 location 格式需同步调整解析。
 9. B4 是效果上界参考，`primary_comparison=False`，不参与显著性检验。
+10. 项目来源为 **PyPI sdist** 而非 GitHub（当前网络不可达），以固定版本 + sha256 替代 commit，清单标注 `source=pypi_sdist`，论文需如实说明。
+11. python-dateutil / pyparsing / packaging 的自带测试存在依赖缺失，记为 `deps_missing`；不影响方法提取与抽样，但要用自带测试做对照时需补依赖后重跑。
+12. 真值标注为**自动草案**（AST／分支／异常规则生成），仅完成 20% 分层复核抽样，尚未人工逐条确认，也未计算一致性系数。
+13. 离线单方法冒烟（more-itertools.one + FakeLLM）MS=0，属预期现象，只能证明链路打通，数值不可用于论文。
 
 ## 后续阶段规划
 
-- 步骤 43～47：6 个项目、120 个方法分层抽样与真值标注（里程碑 M3）
-- 步骤 48～55：全量实验、双口径汇总、失败归因、分组统计、统计检验（里程碑 M4 / M5）
+- 步骤 48～55：受控缺陷集、全量实验、双口径汇总、失败归因、分组统计、统计检验（里程碑 M4 / M5）
 - 步骤 56～61：消融、参数敏感性、mutmut 交叉验证
 - 步骤 62～67：Demo、图表、开源仓库、论文整合与投稿自查（里程碑 M6）

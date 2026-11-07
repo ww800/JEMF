@@ -72,3 +72,4 @@ class RunRecord(BaseModel):
     # ---- 步骤 33～42：阶段三可追溯字段（可选，默认值保持旧行为） ----
     approx_sota: bool = Field(default=False, description="是否为外部同类方法的机制近似实现（B7）")
     prompt_mode: str = Field(default="", description="本次运行使用的 Prompt 模式")
+    model_name: str = Field(default="", description="本次运行使用的模型名（换基座时可区分；B3/B4 为空）")

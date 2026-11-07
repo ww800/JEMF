@@ -186,7 +186,7 @@ def materialize_task(task: SampleTask) -> None:
 # 3. 执行与汇总
 # ============================================================
 SUMMARY_FIELDS = [
-    "config", "seed", "sample_id", "project", "method", "status",
+    "config", "seed", "model", "sample_id", "project", "method", "status",
     "SC", "BC", "ER", "MS", "HR", "TC", "rounds",
     "prompt_mode", "approx_sota", "elapsed_seconds", "fail_reason",
 ]
@@ -203,6 +203,11 @@ def _row_from_result(
     return {
         "config": config_name,
         "seed": seed,
+        "model": (
+            get_settings().model.model_name
+            if get_profile(config_name).source == "llm"
+            else ""
+        ),
         "sample_id": task.sample.sample_id if task.sample else (task.sample_id or task.method),
         "project": task.sample.project if task.sample else task.project,
         "method": task.sample.method_name if task.sample else task.method,
@@ -301,7 +306,13 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         for config_name in config_names:
             profile = get_profile(config_name)
             for seed in seeds:
-                run_id = recorder.build_run_id(config_name, seed)
+                run_id = recorder.build_run_id(
+                    config_name,
+                    seed,
+                    model_name=(
+                        settings.model.model_name if profile.source == "llm" else None
+                    ),
+                )
                 for task in tasks:
                     done = recorder.is_done(run_id, task.sample.sample_id, config_name)
                     print(
@@ -316,7 +327,13 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     for config_name in config_names:
         profile = get_profile(config_name)
         for seed in seeds:
-            run_id = recorder.build_run_id(config_name, seed)
+            run_id = recorder.build_run_id(
+                config_name,
+                seed,
+                model_name=(
+                    settings.model.model_name if profile.source == "llm" else None
+                ),
+            )
             for task in tasks:
                 if not args.force and recorder.is_done(
                     run_id, task.sample.sample_id, config_name
