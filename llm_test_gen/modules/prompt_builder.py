@@ -32,35 +32,8 @@ class PromptBuilder:
     （步骤12-14将添加执行反馈、变异反馈等动态信息）。
     """
 
-    # --------------------------------------------------------
-    # 第一层：角色设定（固定文本）
-    # --------------------------------------------------------
-    ROLE_PROMPT: str = (
-        "你是一位专业的 Python 单元测试工程师，"
-        "精通 pytest 测试框架，具备丰富的测试用例设计经验。"
-        "你的任务是为给定的 Python 函数编写高质量的单元测试。"
-    )
-
-    # --------------------------------------------------------
-    # 第二层：输出约束（固定文本）
-    # --------------------------------------------------------
-    OUTPUT_CONSTRAINT: str = (
-        "输出要求：\n"
-        "1. 仅输出 ```python 包裹的完整可运行代码，不包含任何解释文字。\n"
-        "2. 测试文件和测试函数遵循 pytest 命名规范：文件名以 test_ 开头，函数名以 test_ 开头。\n"
-        "3. 不要引入被测代码以外的额外依赖，仅使用 Python 标准库和 pytest。\n"
-        "4. 每个测试用例使用清晰的 assert 断言，断言表达式应具有明确的语义。"
-    )
-
-    # --------------------------------------------------------
-    # 第三层：覆盖要求（固定文本）
-    # --------------------------------------------------------
-    COVERAGE_REQUIREMENT: str = (
-        "覆盖要求：\n"
-        "1. 覆盖所有正常逻辑分支，确保核心功能正确。\n"
-        "2. 覆盖所有异常分支，验证错误输入和异常情况下的行为。\n"
-        "3. 覆盖边界值，包括空值、零值、最大/最小值等临界情况。"
-    )
+    # 三层固定文本话术已全部迁移至 template_config（步骤14集中管理）：
+    # role_initial / constraint_* / initial_coverage_requirement
 
     def __init__(self) -> None:
         """
@@ -71,10 +44,12 @@ class PromptBuilder:
         self._model_name: str = settings.model.model_name
         self._temperature: float = settings.model.temperature
         self._max_tokens: int = settings.model.max_tokens
+        # 步骤14：模板版本号，随构建结果写入日志，保证实验可追溯
+        self._prompt_version: str = get_template_config().prompt_version
 
     # --------------------------------------------------------
     # 各层文本构建方法（独立定义，方便子类重写）
-    # 步骤14参数化：话术从 template_config 读取，类属性作为兜底默认值
+    # 步骤14参数化：话术全部从 template_config 读取
     # --------------------------------------------------------
     def build_role_section(self) -> str:
         """构建第一层：角色设定文本。子类可重写以自定义角色。"""
@@ -99,8 +74,12 @@ class PromptBuilder:
         )
 
     def build_coverage_section(self) -> str:
-        """构建第三层：覆盖要求文本。子类可重写以自定义覆盖策略。"""
-        return self.COVERAGE_REQUIREMENT
+        """构建第三层：覆盖要求文本（步骤14参数化，从 template_config 读取）。"""
+        return get_template_config().initial_coverage_requirement
+
+    def get_prompt_version(self) -> str:
+        """返回当前模板版本号（步骤14：写入 RoundRecord 日志，便于追溯）"""
+        return self._prompt_version
 
     def build_code_section(self, target_code: str) -> str:
         """
@@ -150,6 +129,11 @@ class PromptBuilder:
             完整的提示词字符串
         """
         return self.build_base_prompt(target_code)
+
+    @property
+    def prompt_version(self) -> str:
+        """模板版本号（只读属性）"""
+        return self._prompt_version
 
     @property
     def model_name(self) -> str:

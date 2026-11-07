@@ -12,9 +12,13 @@
 - get_llm_client()：工厂函数，根据配置动态实例化客户端
 """
 
+import hashlib
+import json
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
 from typing import Iterator, Optional
 
 from openai import OpenAI, APIConnectionError, APITimeoutError, RateLimitError
@@ -52,6 +56,7 @@ class LLMResponse:
 
     text: str = ""                        # 生成的文本
     token_usage: TokenUsage = field(default_factory=TokenUsage)  # token 消耗
+    cache_hit: bool = False               # 是否命中磁盘响应缓存（命中时不发网络请求）
 
     def __str__(self) -> str:
         """返回生成的文本，使本对象可直接当 str 使用"""
@@ -62,6 +67,81 @@ class LLMResponse:
 
     def __bool__(self) -> bool:
         return bool(self.text.strip())
+
+
+# ============================================================
+# 0.1 磁盘响应缓存（步骤4：按 prompt 哈希落盘，重复运行不重复花钱）
+# ============================================================
+def compute_cache_key(
+    prompt: str,
+    model_name: str,
+    temperature: float,
+    max_tokens: int,
+) -> str:
+    """
+    计算缓存键：sha256(模型名 + 温度 + max_tokens + prompt)。
+
+    参数:
+        prompt: 用户提示词
+        model_name: 模型名称
+        temperature: 生成温度
+        max_tokens: 单次最大 token 数
+
+    返回:
+        64 位十六进制 sha256 字符串
+    """
+    payload = f"{model_name}|{temperature}|{max_tokens}|{prompt}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _cache_dir() -> Path:
+    """返回缓存目录（由 PathConfig.cache_dir 集中管理）"""
+    return get_settings().path.cache_dir
+
+
+def _cache_file(cache_key: str) -> Path:
+    """返回缓存键对应的 json 文件路径"""
+    return _cache_dir() / f"{cache_key}.json"
+
+
+def load_cached_response(cache_key: str) -> Optional[dict]:
+    """
+    读取磁盘缓存。
+
+    参数:
+        cache_key: compute_cache_key() 计算出的键
+
+    返回:
+        缓存内容 dict（含 text / prompt_tokens / completion_tokens 等），
+        未命中或文件损坏时返回 None
+    """
+    path = _cache_file(cache_key)
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def save_cached_response(cache_key: str, payload: dict) -> Path:
+    """
+    将原始响应写入磁盘缓存。
+
+    参数:
+        cache_key: 缓存键
+        payload: 待写入的字典（至少含 text / prompt_tokens / completion_tokens）
+
+    返回:
+        写入的文件路径
+    """
+    path = _cache_file(cache_key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = dict(payload)
+    data.setdefault("cache_key", cache_key)
+    data.setdefault("created_at", datetime.now().isoformat(timespec="seconds"))
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
 
 
 # ============================================================
@@ -174,6 +254,20 @@ class OpenAICompatibleClient(BaseLLMClient):
             timeout=self._timeout,
         )
 
+        # 累计 token 统计（变更11.1：按方法累计 TC 的基础；
+        # 每个被测方法开始时调 reset_cumulative_usage() 清零即可得到单方法口径）
+        self._cumulative_usage: TokenUsage = TokenUsage()
+        self._call_count: int = 0
+
+        # 按样本累计 Token（步骤4：TC 指标的唯一数据来源）
+        self._sample_id: Optional[str] = None
+        self._sample_usage: TokenUsage = TokenUsage()
+        self._sample_call_count: int = 0
+
+        # 磁盘缓存开关与命中计数
+        self._cache_enabled: bool = settings.model.enable_response_cache
+        self._cache_hits: int = 0
+
     def _build_messages(
         self,
         prompt: str,
@@ -212,6 +306,29 @@ class OpenAICompatibleClient(BaseLLMClient):
         temp = temperature if temperature is not None else self._temperature
         tokens = max_tokens or self._max_tokens
 
+        # === 步骤4：先查磁盘缓存，命中则不发网络请求 ===
+        cache_key = compute_cache_key(
+            prompt=prompt,
+            model_name=self._model_name,
+            temperature=temp,
+            max_tokens=tokens,
+        )
+        if self._cache_enabled:
+            cached = load_cached_response(cache_key)
+            if cached is not None:
+                usage = TokenUsage(
+                    prompt_tokens=int(cached.get("prompt_tokens", 0) or 0),
+                    completion_tokens=int(cached.get("completion_tokens", 0) or 0),
+                    total_tokens=int(cached.get("total_tokens", 0) or 0),
+                )
+                # 若缓存中缺少 total_tokens，按 prompt + completion 补齐
+                if usage.total_tokens == 0:
+                    usage.total_tokens = usage.prompt_tokens + usage.completion_tokens
+                self._accumulate_usage(usage)
+                self._cache_hits += 1
+                print(f"[缓存命中] {cache_key[:12]}..., 复用原始响应")
+                return LLMResponse(text=cached.get("text", ""), token_usage=usage, cache_hit=True)
+
         last_exception: Optional[Exception] = None
 
         for attempt in range(1, self._max_retries + 1):
@@ -234,6 +351,27 @@ class OpenAICompatibleClient(BaseLLMClient):
                         completion_tokens=resp.usage.completion_tokens or 0,
                         total_tokens=resp.usage.total_tokens or 0,
                     )
+                self._accumulate_usage(usage)
+
+                # === 步骤4：原始响应落盘缓存，供断点续跑/重复运行复用 ===
+                if self._cache_enabled:
+                    try:
+                        save_cached_response(
+                            cache_key,
+                            {
+                                "text": text,
+                                "prompt_tokens": usage.prompt_tokens,
+                                "completion_tokens": usage.completion_tokens,
+                                "total_tokens": usage.total_tokens,
+                                "model_name": self._model_name,
+                                "temperature": temp,
+                                "max_tokens": tokens,
+                                "prompt": prompt,
+                            },
+                        )
+                    except Exception as e:
+                        # 缓存写入失败不影响主流程
+                        print(f"[警告] 响应缓存写入失败: {type(e).__name__}: {e}")
 
                 return LLMResponse(text=text, token_usage=usage)
 
@@ -316,6 +454,83 @@ class OpenAICompatibleClient(BaseLLMClient):
             keep_alive: 驻留时间，如 "5m"（5分钟）、"0"（用完即卸载）
         """
         self._keep_alive = keep_alive
+
+    # --------------------------------------------------------
+    # 累计 token 统计（变更11.1）
+    # --------------------------------------------------------
+    def _accumulate_usage(self, usage: TokenUsage) -> None:
+        """累加单次调用的 token 消耗（全局累计 + 当前样本累计）。"""
+        self._cumulative_usage.prompt_tokens += usage.prompt_tokens
+        self._cumulative_usage.completion_tokens += usage.completion_tokens
+        self._cumulative_usage.total_tokens += usage.total_tokens
+        self._call_count += 1
+
+        # 按样本累计（若尚未 begin_sample，也先记到样本桶，end_sample 时再清算）
+        self._sample_usage.prompt_tokens += usage.prompt_tokens
+        self._sample_usage.completion_tokens += usage.completion_tokens
+        self._sample_usage.total_tokens += usage.total_tokens
+        self._sample_call_count += 1
+
+    def get_cumulative_usage(self) -> dict:
+        """
+        返回自上次清零以来的累计 token 消耗（全局口径）。
+
+        返回:
+            dict: {prompt_tokens, completion_tokens, total_tokens, call_count, cache_hits}
+        """
+        return {
+            "prompt_tokens": self._cumulative_usage.prompt_tokens,
+            "completion_tokens": self._cumulative_usage.completion_tokens,
+            "total_tokens": self._cumulative_usage.total_tokens,
+            "call_count": self._call_count,
+            "cache_hits": self._cache_hits,
+        }
+
+    def reset_cumulative_usage(self) -> None:
+        """清零全局累计统计（按方法口径请改用 begin_sample / end_sample）。"""
+        self._cumulative_usage = TokenUsage()
+        self._call_count = 0
+        self._cache_hits = 0
+
+    # --------------------------------------------------------
+    # 按方法（样本）累计 Token 记账（步骤4）
+    # --------------------------------------------------------
+    def begin_sample(self, sample_id: str) -> None:
+        """
+        开始一个样本的 Token 记账，清零该样本累计。
+
+        参数:
+            sample_id: 样本唯一标识（如 run_id + method_name）
+        """
+        self._sample_id = sample_id
+        self._sample_usage = TokenUsage()
+        self._sample_call_count = 0
+
+    def end_sample(self) -> dict:
+        """
+        结束当前样本记账，返回该样本累计 Token 消耗。
+
+        返回:
+            dict: {sample_id, prompt_tokens, completion_tokens, total_tokens, call_count}
+        """
+        result = self.get_sample_tokens()
+        self._sample_id = None
+        return result
+
+    def get_sample_tokens(self) -> dict:
+        """
+        返回当前样本自 begin_sample 以来的累计 Token 消耗（不清零）。
+
+        返回:
+            dict: {sample_id, prompt_tokens, completion_tokens, total_tokens, call_count}
+        """
+        return {
+            "sample_id": self._sample_id,
+            "prompt_tokens": self._sample_usage.prompt_tokens,
+            "completion_tokens": self._sample_usage.completion_tokens,
+            "total_tokens": self._sample_usage.total_tokens,
+            "call_count": self._sample_call_count,
+        }
 
     @property
     def model_name(self) -> str:

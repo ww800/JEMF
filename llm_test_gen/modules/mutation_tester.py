@@ -8,7 +8,14 @@
 - 注入策略：AST 级注入（parse → 定位节点 → 应用变异 → astunparse），
   而非字符串行替换，确保语法正确
 - 杀死判定：pytest 返回码 1（有失败）= 杀死，返回码 0（全通过）= 存活
-- MS 计算公式：MS = killed / total × 100%（变更10：不做等价变异体排除）
+- 执行隔离：subprocess 拉起独立 pytest 进程 + 超时防护
+  （默认 30s，template_config.mutation_test_timeout_seconds 可配），
+  超时按杀死处理（变异测试惯例）；避免死循环/高耗时变异体挂死宿主进程
+- MS 计算公式：MS = killed / total × 100%（变更10：不做等价变异体排除；
+  抽样开启时 total 为实际执行的抽样数，抽样关闭时即全部变异体）
+- 变异体抽样（步骤21）：按比例抽样，默认 30%、最少 20 个，可通过
+  template_config.enable_mutation_sampling / mutation_sampling_ratio /
+  mutation_sampling_min_count 配置；抽样使用固定种子，保证可复现
 - 消融开关：enable_mutation_feedback=False 时直接返回空结果（变更8）
 """
 
@@ -16,9 +23,12 @@ import ast
 import astunparse
 import copy
 import logging
+import math
 import os
+import random
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -78,6 +88,13 @@ class MutationTester:
             self._enabled: bool = enable_mutation
         else:
             self._enabled = self.config.enable_mutation_feedback
+        # 单变异体执行超时（秒），SUP-2 修复：防死循环/高耗时变异体挂死实验
+        self._timeout_seconds: int = self.config.mutation_test_timeout_seconds
+
+        # 步骤21：变异体抽样配置（控制大函数上的实验成本）
+        self._sampling_enabled: bool = self.config.enable_mutation_sampling
+        self._sampling_ratio: float = self.config.mutation_sampling_ratio
+        self._sampling_min_count: int = self.config.mutation_sampling_min_count
 
     # --------------------------------------------------------
     # 主入口
@@ -87,6 +104,7 @@ class MutationTester:
         target_code: str,
         test_code: str,
         mutants: list[MutationInfo] | None = None,
+        seed: int | None = None,
     ) -> MutationTestSummary:
         """
         核心方法：执行变异测试。
@@ -96,6 +114,7 @@ class MutationTester:
             test_code: 测试代码
             mutants: 步骤18 Mutator 生成的变异体列表。
                 若为 None，内部自动调用 Mutator.generate_mutants() 生成。
+            seed: 抽样随机种子，None 时取 IterationConfig.random_seeds[0]
 
         返回:
             MutationTestSummary：包含每个变异体的 kill_status 更新结果 + 汇总统计
@@ -130,6 +149,32 @@ class MutationTester:
                 execution_time_ms=round((time.time() - start_time) * 1000, 2),
             )
 
+        # === 步骤21：变异体抽样（固定种子，保证可复现） ===
+        full_mutant_count = len(mutants)
+        sampling_enabled = False
+        if self._sampling_enabled and full_mutant_count > self._sampling_min_count:
+            try:
+                from config.config import get_settings
+                default_seed = get_settings().iteration.random_seeds[0]
+            except Exception:
+                default_seed = 42
+            actual_seed = seed if seed is not None else default_seed
+            target_count = max(
+                self._sampling_min_count,
+                math.ceil(full_mutant_count * self._sampling_ratio),
+            )
+            target_count = min(target_count, full_mutant_count)
+            picked_indices = sorted(
+                random.Random(actual_seed).sample(range(full_mutant_count), target_count)
+            )
+            mutants = [mutants[i] for i in picked_indices]
+            sampling_enabled = True
+            logger.info(
+                "MutationTester: 抽样执行 %d/%d 个变异体（ratio=%.0f%%, min=%d, seed=%s）",
+                target_count, full_mutant_count, self._sampling_ratio * 100,
+                self._sampling_min_count, actual_seed,
+            )
+
         # === 逐变异体测试 ===
         results: list[MutationInfo] = []
         killed_count = 0
@@ -158,6 +203,8 @@ class MutationTester:
             results.append(mutant)
 
         # === 计算 MS ===
+        # 口径说明：MS = killed / 本次实际执行数 × 100%，不排除等价变异体；
+        # 抽样开启时 total 为抽样数，抽样关闭时即为全部变异体。
         total = len(results)
         ms = (killed_count / total * 100.0) if total > 0 else 0.0
 
@@ -169,6 +216,8 @@ class MutationTester:
             mutation_score=round(ms, 2),
             results=results,
             execution_time_ms=round((time.time() - start_time) * 1000, 2),
+            sampling_enabled=sampling_enabled,
+            full_mutant_count=full_mutant_count,
         )
 
     # --------------------------------------------------------
@@ -207,22 +256,35 @@ class MutationTester:
             with open(test_file, "w", encoding="utf-8") as f:
                 f.write(self._prepare_test_code(test_code, target_file))
 
-            # 3. 运行 pytest
-            old_cwd = os.getcwd()
-            os.chdir(tmp_dir)
+            # 3. 运行 pytest（subprocess 隔离 + 超时防护）
+            # 变异体可能引入死循环/高耗时，同进程 pytest.main 会挂死整个实验；
+            # 统一为与 TestRunner 一致的 subprocess 风格（SUP-2 修复）
+            cmd = [
+                sys.executable, "-m", "pytest",
+                "-q", "--tb=no", "--no-header", "-p", "no:warnings",
+                test_file,
+            ]
             try:
-                ret = pytest.main(
-                    ["-q", "--tb=no", "--no-header", "-p", "no:warnings", test_file]
+                proc = subprocess.run(
+                    cmd,
+                    cwd=tmp_dir,
+                    timeout=self._timeout_seconds,
+                    capture_output=True,  # 只取返回码，不解析输出（bytes 避免编码问题）
                 )
-                # pytest 返回码：0=全通过, 1=有失败, ≥2=collection/内部错误
-                if ret == 0:
-                    return False  # 测试全过 → 变异体存活
-                if ret == 1:
-                    return True  # 有测试失败 → 变异体被杀死
-                # ret ≥ 2：pytest collection error / internal error
-                raise RuntimeError(f"pytest 返回码 {ret}（collection 或内部错误）")
-            finally:
-                os.chdir(old_cwd)
+                ret = proc.returncode
+            except subprocess.TimeoutExpired:
+                logger.warning(
+                    "MutationTester: 变异体 %s 执行超时（>%ds），按杀死处理",
+                    mutant.mutant_id, self._timeout_seconds,
+                )
+                return True  # 超时 = 测试未能通过 → 记为杀死（变异测试惯例）
+            # pytest 返回码：0=全通过, 1=有失败, ≥2=collection/内部错误
+            if ret == 0:
+                return False  # 测试全过 → 变异体存活
+            if ret == 1:
+                return True  # 有测试失败 → 变异体被杀死
+            # ret ≥ 2：pytest collection error / internal error
+            raise RuntimeError(f"pytest 返回码 {ret}（collection 或内部错误）")
         finally:
             # 清理临时目录
             try:

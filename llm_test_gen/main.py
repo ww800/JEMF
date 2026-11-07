@@ -9,7 +9,7 @@ LLM Unit Test Generator — 最小闭环联调脚本
 3. LLMClient 调用模型生成测试代码
 4. TestRunner 执行测试
 5. 若失败，FeedbackBuilder 构建修复提示词，LLM 修复，重新执行
-6. 最多 3 轮修复，收敛或耗尽轮次后打印总结
+6. 最多 5 轮修复（读 IterationConfig.max_exec_rounds），收敛或耗尽轮次后打印总结
 
 运行方式：
     cd llm_test_gen
@@ -39,10 +39,6 @@ def divide(a, b):
         raise ValueError("除数不能为零")
     return a / b
 """
-
-# 最大修复轮次
-MAX_REPAIR_ROUNDS = 3
-
 
 # ============================================================
 # 辅助函数：从 LLM 输出中提取 Python 代码
@@ -88,6 +84,7 @@ def run_pipeline() -> None:
         print(f"  温度: {settings.model.temperature}")
         print(f"  最大 token: {settings.model.max_tokens}")
         print(f"  超时: {settings.model.timeout}s")
+        print(f"  执行反馈轮次上限: {settings.iteration.max_exec_rounds}")
         print("  ✅ 配置加载成功")
     except Exception as e:
         print(f"  ❌ 配置加载失败: {type(e).__name__}: {e}")
@@ -157,11 +154,13 @@ def run_pipeline() -> None:
     if result.get("passed", False):
         print("\n  ✅ 测试全部通过，无需修复，闭环完成！")
     else:
-        print(f"\n  ❌ 测试未通过，进入修复闭环（最多 {MAX_REPAIR_ROUNDS} 轮）")
+        # 修复轮次统一读配置（步骤3：消灭硬编码）
+        max_repair_rounds = settings.iteration.max_exec_rounds
+        print(f"\n  ❌ 测试未通过，进入修复闭环（最多 {max_repair_rounds} 轮）")
         current_test_code = test_code
         last_result = result
 
-        for round_num in range(1, MAX_REPAIR_ROUNDS + 1):
+        for round_num in range(1, max_repair_rounds + 1):
             print(f"\n[步骤5.{round_num}] 第 {round_num} 轮修复")
             print("-" * 50)
 
@@ -213,10 +212,10 @@ def run_pipeline() -> None:
                 break
             else:
                 print(f"  第 {round_num} 轮修复仍未通过，", end="")
-                if round_num < MAX_REPAIR_ROUNDS:
+                if round_num < max_repair_rounds:
                     print("继续下一轮修复...")
                 else:
-                    print(f"已达最大修复轮次（{MAX_REPAIR_ROUNDS}），闭环结束。")
+                    print(f"已达最大修复轮次（{max_repair_rounds}），闭环结束。")
 
     # --------------------------------------------------------
     # 步骤6：联调总结

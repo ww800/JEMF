@@ -15,9 +15,11 @@
 LLM_BASE_URL=http://localhost:11434/v1
 LLM_API_KEY=ollama
 LLM_MODEL_NAME=qwen2.5-coder:3b
-LLM_TEMPERATURE=0.1
+LLM_TEMPERATURE=0.2
 LLM_MAX_TOKENS=2048
+LLM_MAX_TOKEN_BUDGET=8000
 LLM_TIMEOUT=60
+LLM_ENABLE_RESPONSE_CACHE=true
 
 # 迭代控制
 ITER_MAX_EXEC_ROUNDS=5
@@ -25,6 +27,13 @@ ITER_MAX_MUTATION_ROUNDS=3
 ITER_COVERAGE_THRESHOLD=0.9
 ITER_KILL_RATE_THRESHOLD=0.8
 ITER_CONSECUTIVE_NO_IMPROVE_LIMIT=2
+ITER_MUTATION_CONSECUTIVE_NO_IMPROVE_LIMIT=1
+ITER_RANDOM_SEEDS=42,2024,2025
+
+# 路径配置（可覆盖）
+LOG_DIR=outputs/logs
+LLM_CACHE_DIR=outputs/cache
+RUNS_DIR=outputs/runs
 
 # 过滤配置
 FILTER_ENABLE_HALLUCINATION=true
@@ -45,9 +54,15 @@ from config.constants import (
     EXPERIMENTS_DIR,
     REPORTS_DIR,
     LOGS_DIR,
+    CACHE_DIR,
+    RUNS_DIR,
     MAX_EXEC_ROUNDS,
     MAX_MUTATION_ROUNDS,
     CONSECUTIVE_NO_IMPROVE,
+    MUTATION_NO_IMPROVE,
+    MAX_TOKEN_BUDGET,
+    RANDOM_SEEDS,
+    DEFAULT_TEMPERATURE,
     HallucinationRule,
 )
 
@@ -74,20 +89,29 @@ class ModelConfig(BaseModel):
         description="模型名称",
     )
     temperature: float = Field(
-        default=0.1,
+        default=DEFAULT_TEMPERATURE,
         ge=0.0,
         le=2.0,
-        description="生成温度，越低输出越确定",
+        description="生成温度，越低输出越确定（默认 0.2，与论文口径一致）",
     )
     max_tokens: int = Field(
         default=2048,
         gt=0,
         description="单次生成最大 token 数",
     )
+    max_token_budget: int = Field(
+        default=MAX_TOKEN_BUDGET,
+        gt=0,
+        description="单方法 Token 预算（跨轮次累计，耗尽即终止迭代）",
+    )
     timeout: int = Field(
         default=60,
         gt=0,
         description="请求超时时间（秒）",
+    )
+    enable_response_cache: bool = Field(
+        default=True,
+        description="是否启用 LLM 原始响应磁盘缓存（按 prompt 哈希命中即复用）",
     )
 
 
@@ -122,7 +146,16 @@ class IterationConfig(BaseModel):
     consecutive_no_improve_limit: int = Field(
         default=CONSECUTIVE_NO_IMPROVE,
         gt=0,
-        description="连续无提升终止轮次",
+        description="执行通道连续无提升终止轮次",
+    )
+    mutation_consecutive_no_improve_limit: int = Field(
+        default=MUTATION_NO_IMPROVE,
+        gt=0,
+        description="变异通道连续无提升终止轮次",
+    )
+    random_seeds: List[int] = Field(
+        default_factory=lambda: list(RANDOM_SEEDS),
+        description="固定随机种子列表（多轮重复实验可复现）",
     )
 
 
@@ -174,6 +207,14 @@ class PathConfig(BaseModel):
         default=LOGS_DIR,
         description="运行日志输出目录",
     )
+    cache_dir: Path = Field(
+        default=CACHE_DIR,
+        description="LLM 原始响应缓存目录",
+    )
+    runs_dir: Path = Field(
+        default=RUNS_DIR,
+        description="实验运行记录目录（步骤8 断点续跑）",
+    )
 
 
 # ============================================================
@@ -202,9 +243,11 @@ def get_settings() -> Settings:
             base_url=_env_str("LLM_BASE_URL", "http://localhost:11434/v1"),
             api_key=_env_str("LLM_API_KEY", "ollama"),
             model_name=_env_str("LLM_MODEL_NAME", "qwen2.5-coder:3b"),
-            temperature=_env_float("LLM_TEMPERATURE", 0.1),
+            temperature=_env_float("LLM_TEMPERATURE", DEFAULT_TEMPERATURE),
             max_tokens=_env_int("LLM_MAX_TOKENS", 2048),
+            max_token_budget=_env_int("LLM_MAX_TOKEN_BUDGET", MAX_TOKEN_BUDGET),
             timeout=_env_int("LLM_TIMEOUT", 60),
+            enable_response_cache=_env_bool("LLM_ENABLE_RESPONSE_CACHE", True),
         ),
         iteration=IterationConfig(
             max_exec_rounds=_env_int("ITER_MAX_EXEC_ROUNDS", MAX_EXEC_ROUNDS),
@@ -212,11 +255,18 @@ def get_settings() -> Settings:
             coverage_threshold=_env_float("ITER_COVERAGE_THRESHOLD", 0.9),
             kill_rate_threshold=_env_float("ITER_KILL_RATE_THRESHOLD", 0.8),
             consecutive_no_improve_limit=_env_int("ITER_CONSECUTIVE_NO_IMPROVE_LIMIT", CONSECUTIVE_NO_IMPROVE),
+            mutation_consecutive_no_improve_limit=_env_int("ITER_MUTATION_CONSECUTIVE_NO_IMPROVE_LIMIT", MUTATION_NO_IMPROVE),
+            random_seeds=_env_int_list("ITER_RANDOM_SEEDS", RANDOM_SEEDS),
         ),
         filter=FilterConfig(
             enable_hallucination_filter=_env_bool("FILTER_ENABLE_HALLUCINATION", True),
             redundancy_similarity_threshold=_env_float("FILTER_REDUNDANCY_THRESHOLD", 0.8),
             assertion_validity_check=_env_bool("FILTER_ASSERTION_VALIDITY_CHECK", True),
+        ),
+        path=PathConfig(
+            logs_dir=_env_path("LOG_DIR", LOGS_DIR),
+            cache_dir=_env_path("LLM_CACHE_DIR", CACHE_DIR),
+            runs_dir=_env_path("RUNS_DIR", RUNS_DIR),
         ),
     )
 
@@ -254,6 +304,22 @@ def _env_bool(key: str, default: bool) -> bool:
     return val.lower() in ("true", "1", "yes", "on")
 
 
+def _env_path(key: str, default: Path) -> Path:
+    """读取路径环境变量"""
+    import os
+    val = os.environ.get(key)
+    return Path(val) if val else default
+
+
+def _env_int_list(key: str, default: List[int]) -> List[int]:
+    """读取逗号分隔的整数列表环境变量，如 '42,2024,2025'"""
+    import os
+    val = os.environ.get(key)
+    if not val:
+        return list(default)
+    return [int(x.strip()) for x in val.split(",") if x.strip()]
+
+
 # ============================================================
 # 7. 调试函数：打印当前配置
 # ============================================================
@@ -270,7 +336,9 @@ def print_config() -> None:
     print(f"  model_name:            {settings.model.model_name}")
     print(f"  temperature:           {settings.model.temperature}")
     print(f"  max_tokens:            {settings.model.max_tokens}")
+    print(f"  max_token_budget:      {settings.model.max_token_budget}")
     print(f"  timeout:               {settings.model.timeout}s")
+    print(f"  response_cache:        {settings.model.enable_response_cache}")
 
     print("\n[迭代控制]")
     print(f"  max_exec_rounds:       {settings.iteration.max_exec_rounds}")
@@ -278,6 +346,8 @@ def print_config() -> None:
     print(f"  coverage_threshold:    {settings.iteration.coverage_threshold}")
     print(f"  kill_rate_threshold:   {settings.iteration.kill_rate_threshold}")
     print(f"  no_improve_limit:      {settings.iteration.consecutive_no_improve_limit}")
+    print(f"  mut_no_improve_limit:  {settings.iteration.mutation_consecutive_no_improve_limit}")
+    print(f"  random_seeds:          {settings.iteration.random_seeds}")
 
     print("\n[过滤配置]")
     print(f"  hallucination_filter:  {settings.filter.enable_hallucination_filter}")
@@ -290,5 +360,7 @@ def print_config() -> None:
     print(f"  experiments_dir:       {settings.path.experiments_dir}")
     print(f"  reports_dir:           {settings.path.reports_dir}")
     print(f"  logs_dir:              {settings.path.logs_dir}")
+    print(f"  cache_dir:             {settings.path.cache_dir}")
+    print(f"  runs_dir:              {settings.path.runs_dir}")
 
     print("\n" + "=" * 60)

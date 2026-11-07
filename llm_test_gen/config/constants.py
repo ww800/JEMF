@@ -35,7 +35,17 @@ TEST_FUNC_PATTERN: str = "test_*"
 # ============================================================
 MAX_EXEC_ROUNDS: int = 5          # 执行反馈最大轮次
 MAX_MUTATION_ROUNDS: int = 3      # 变异反馈最大轮次
-CONSECUTIVE_NO_IMPROVE: int = 2    # 连续无提升终止轮次
+CONSECUTIVE_NO_IMPROVE: int = 2   # 执行通道连续无提升终止轮次
+MUTATION_NO_IMPROVE: int = 1       # 变异通道连续无提升终止轮次
+
+# 单方法 Token 预算（步骤3/步骤18：预算耗尽即终止，防止按量付费 API 超支）
+MAX_TOKEN_BUDGET: int = 8000
+
+# 固定随机种子列表（步骤3：多轮重复实验的可复现性保障）
+RANDOM_SEEDS: list[int] = [42, 2024, 2025]
+
+# 默认生成温度（与论文口径一致）
+DEFAULT_TEMPERATURE: float = 0.2
 
 
 # ============================================================
@@ -92,6 +102,8 @@ PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
 EXPERIMENTS_DIR: Path = PROJECT_ROOT / "outputs" / "experiments"
 REPORTS_DIR: Path = PROJECT_ROOT / "outputs" / "reports"
 LOGS_DIR: Path = PROJECT_ROOT / "outputs" / "logs"
+CACHE_DIR: Path = PROJECT_ROOT / "outputs" / "cache"      # LLM 原始响应磁盘缓存
+RUNS_DIR: Path = PROJECT_ROOT / "outputs" / "runs"        # 实验运行记录（步骤8）
 
 
 # ============================================================
@@ -120,6 +132,10 @@ __all__ = [
     "MAX_EXEC_ROUNDS",
     "MAX_MUTATION_ROUNDS",
     "CONSECUTIVE_NO_IMPROVE",
+    "MUTATION_NO_IMPROVE",
+    "MAX_TOKEN_BUDGET",
+    "RANDOM_SEEDS",
+    "DEFAULT_TEMPERATURE",
     # 变异测试算子枚举
     "MutationOperator",
     # 幻觉过滤规则枚举
@@ -129,6 +145,8 @@ __all__ = [
     "EXPERIMENTS_DIR",
     "REPORTS_DIR",
     "LOGS_DIR",
+    "CACHE_DIR",
+    "RUNS_DIR",
     # 评测集配置
     "EVAL_TARGET_METHOD_COUNT",
     "EVAL_SIMPLE_RATIO",

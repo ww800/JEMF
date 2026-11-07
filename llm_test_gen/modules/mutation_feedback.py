@@ -65,13 +65,19 @@ class MutationFeedbackGenerator:
     ```
     """
 
-    def __init__(self, enable_mutation: bool | None = None) -> None:
+    def __init__(
+        self,
+        enable_mutation: bool | None = None,
+        mode: str | None = None,
+    ) -> None:
         """
         初始化变异反馈生成器。
 
         参数:
             enable_mutation: True=启用变异反馈, False=禁用(变更8消融开关),
                 None=从 template_config.enable_mutation_feedback 读取（默认）
+            mode: 反馈模式 "basic"（基础版精简）/"extended"（扩展版完整模板），
+                None=从 template_config.mutation_feedback_mode 读取（默认 extended）
         """
         self.config = get_template_config()
         if enable_mutation is not None:
@@ -79,6 +85,19 @@ class MutationFeedbackGenerator:
         else:
             self._enabled = self.config.enable_mutation_feedback
         self._fb = FeedbackBuilder()
+        # 步骤23：基础版/扩展版双模式（配置开关控制）
+        self._mode: str = self._normalize_mode(mode or self.config.mutation_feedback_mode)
+
+    @staticmethod
+    def _normalize_mode(mode: str) -> str:
+        """校验反馈模式，非法值回退 extended"""
+        value = str(mode).strip().lower()
+        return value if value in ("basic", "extended") else "extended"
+
+    @property
+    def feedback_mode(self) -> str:
+        """当前反馈模式：basic / extended"""
+        return self._mode
 
     # --------------------------------------------------------
     # 单变异体反馈
@@ -117,6 +136,8 @@ class MutationFeedbackGenerator:
             )
 
         try:
+            if self._mode == "basic":
+                return self._build_basic_single(mutant, target_code, test_code, round_num)
             return self._fb.build_mutation_prompt(
                 test_code=test_code,
                 target_code=target_code,
@@ -162,6 +183,8 @@ class MutationFeedbackGenerator:
             return ""
 
         try:
+            if self._mode == "basic":
+                return self._build_basic_batch(mutant_objects, target_code, test_code, round_num)
             return self._fb.build_batch_mutation_prompt(
                 test_code=test_code,
                 target_code=target_code,
@@ -225,17 +248,58 @@ class MutationFeedbackGenerator:
             logger.info("MutationFeedbackGenerator: 无存活变异体，无需反馈")
             return ""
 
-        # === 生成批量反馈 ===
-        try:
-            return self._fb.build_batch_mutation_prompt(
-                test_code=test_code,
-                target_code=target_code,
-                alive_mutants=survived,
-                round_num=round_num,
+        # === 生成批量反馈（按当前模式分发：basic / extended） ===
+        return self.generate_batch(
+            survived, target_code, test_code, round_num=round_num
+        )
+
+    # --------------------------------------------------------
+    # 步骤23：基础版（basic）精简反馈
+    # --------------------------------------------------------
+    def _build_basic_single(
+        self,
+        mutant: MutationInfo,
+        target_code: str,
+        test_code: str,
+        round_num: int,
+    ) -> str:
+        """基础版单变异体反馈：只给变异差异 + 一条定向指令，不加三层模板。"""
+        return (
+            f"【变异反馈·基础版】第 {round_num} 轮\n"
+            f"存活变异体：{mutant.mutant_id}（{mutant.operator}），位置：{mutant.location}\n"
+            f"原始代码：{mutant.original_code}\n"
+            f"变异代码：{mutant.mutated_code}\n\n"
+            f"被测代码：\n```python\n{target_code}\n```\n\n"
+            f"当前测试代码：\n```python\n{test_code}\n```\n\n"
+            "请仅针对上述变异位置补充至少一个能区分原始行为与变异行为的 pytest 用例，"
+            "只输出新增的测试代码。"
+        )
+
+    def _build_basic_batch(
+        self,
+        mutants: list[MutationInfo],
+        target_code: str,
+        test_code: str,
+        round_num: int,
+    ) -> str:
+        """基础版批量反馈：列出全部存活变异体差异 + 一条综合指令。"""
+        lines: list[str] = [f"【变异反馈·基础版】第 {round_num} 轮", f"存活变异体 {len(mutants)} 个："]
+        for m in mutants:
+            lines.append(
+                f"- {m.mutant_id}（{m.operator}）位置 {m.location}："
+                f"{m.original_code} → {m.mutated_code}"
             )
-        except RuntimeError as e:
-            logger.warning("MutationFeedbackGenerator: FeedbackBuilder 开关关闭: %s", e)
-            return ""
+        lines.extend(
+            [
+                "",
+                f"被测代码：\n```python\n{target_code}\n```",
+                "",
+                f"当前测试代码：\n```python\n{test_code}\n```",
+                "",
+                "请针对上述变异位置补充能杀死这些变异体的 pytest 用例，只输出新增的测试代码。",
+            ]
+        )
+        return "\n".join(lines)
 
     # --------------------------------------------------------
     # 内部：输入格式统一化
@@ -292,3 +356,8 @@ class MutationFeedbackGenerator:
             "MutationFeedbackGenerator 消融开关切换为: %s",
             "启用" if enabled else "禁用",
         )
+
+    def set_feedback_mode(self, mode: str) -> None:
+        """运行时切换反馈模式：basic / extended（步骤23）"""
+        self._mode = self._normalize_mode(mode)
+        logger.info("MutationFeedbackGenerator 反馈模式切换为: %s", self._mode)

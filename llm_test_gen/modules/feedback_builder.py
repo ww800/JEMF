@@ -61,7 +61,8 @@ class ErrorCode(str, Enum):
     ZERO_DIVISION = "E201"          # 除零错误
     INDEX_ERROR = "E202"            # 索引越界
     KEY_ERROR = "E203"              # 键不存在
-    FILE_NOT_FOUND = "E204"         # 文件不存在
+    FILE_NOT_FOUND = "E204"         # 文件不存在 / NonExistentAPI（幻觉 API，变更13.1）
+    NON_EXISTENT_API = "E204"       # E204 别名：调用不存在的 API / 属性 / 名称
 
     # 超时与资源类
     TIMEOUT_ERROR = "E301"          # 执行超时
@@ -90,11 +91,23 @@ def map_error_to_code(error_type: str, error_message: str = "") -> ErrorCode:
 
     返回:
         对应的 ErrorCode 枚举值
+
+    编号口径（与 error_parser.py 文件头一致，以代码实际行为为准）：
+        本库 E004 = ImportError、E104 = AttributeError、E204 = NonExistentAPI；
+        旧文档中的 E201/E202 槽位在本库分别被 ZeroDivisionError/IndexError 占用。
     """
     # 步骤14参数化：自定义映射覆盖优先（变更13扩展点）
     overrides = get_template_config().error_code_overrides
     if error_type in overrides:
         return ErrorCode(overrides[error_type])
+
+    # NonExistentAPI 检测（变更13.1：幻觉 API 场景归入 E204，致命）
+    # AttributeError "'x' object has no attribute 'y'"
+    # NameError "name 'foo' is not defined"
+    if error_type in ("AttributeError", "NameError"):
+        _msg = error_message.lower()
+        if "has no attribute" in _msg or "is not defined" in _msg:
+            return ErrorCode.NON_EXISTENT_API
 
     # error_type 精确映射表
     type_mapping: dict[str, ErrorCode] = {
@@ -152,37 +165,8 @@ class FeedbackBuilder:
     便于后续步骤统一管理和扩展。
     """
 
-    # --------------------------------------------------------
-    # 第一层：角色设定（固定文本）
-    # --------------------------------------------------------
-    ROLE_PROMPT: str = (
-        "你是一位专业的 Python 单元测试修复专家，"
-        "精通 pytest 框架和深度调试技术。"
-        "你的任务是分析失败的测试用例，修复其中的错误，"
-        "使修复后的测试代码能够正确通过 pytest 执行。"
-    )
-
-    # --------------------------------------------------------
-    # 第二层：输出约束（固定文本）
-    # --------------------------------------------------------
-    OUTPUT_CONSTRAINT: str = (
-        "输出要求：\n"
-        "1. 仅输出 ```python 包裹的完整可运行测试代码，不包含任何解释文字。\n"
-        "2. 测试文件和测试函数遵循 pytest 命名规范：文件名以 test_ 开头，函数名以 test_ 开头。\n"
-        "3. 不要引入被测代码以外的额外依赖，仅使用 Python 标准库和 pytest。\n"
-        "4. 每个测试用例使用清晰的 assert 断言，断言表达式应具有明确的语义。"
-    )
-
-    # --------------------------------------------------------
-    # 第三层：修复要求（固定文本）
-    # --------------------------------------------------------
-    REPAIR_REQUIREMENT: str = (
-        "修复要求：\n"
-        "1. 仔细分析报错日志，定位失败原因（断言错误、导入缺失、语法错误、异常不匹配等）。\n"
-        "2. 针对性修复测试代码逻辑或导入错误，不要修改被测函数本身。\n"
-        "3. 保留原有有效的测试用例，仅修复或替换有问题的部分。\n"
-        "4. 修复后需重新覆盖正常逻辑分支、所有异常分支和边界值。"
-    )
+    # 三层固定文本话术已全部迁移至 template_config（步骤14集中管理）：
+    # role_fix / fix_output_constraints / fix_repair_requirements
 
     def __init__(self) -> None:
         """
@@ -198,16 +182,29 @@ class FeedbackBuilder:
     # 各层文本构建方法（独立定义，方便子类重写）
     # --------------------------------------------------------
     def build_role_section(self) -> str:
-        """构建第一层：角色设定文本。子类可重写以自定义角色。"""
-        return self.ROLE_PROMPT
+        """构建第一层：角色设定文本（步骤14参数化，从 template_config 读取）。"""
+        return get_template_config().role_fix
 
     def build_constraint_section(self) -> str:
-        """构建第二层：输出约束文本。子类可重写以自定义约束。"""
-        return self.OUTPUT_CONSTRAINT
+        """
+        构建第二层：输出约束文本（步骤14参数化）。
+
+        首行保留 ```python 包裹要求（main.py 的 extract_code 依赖该格式），
+        其余约束项从 template_config.fix_output_constraints 读取。
+        """
+        tc = get_template_config()
+        constraints: list[str] = [
+            f"仅输出 ```python 包裹的完整可运行测试代码，{tc.constraint_code_only}"
+        ]
+        constraints.extend(tc.fix_output_constraints)
+        numbered = "\n".join(f"{i}. {c}" for i, c in enumerate(constraints, 1))
+        return f"输出要求：\n{numbered}"
 
     def build_repair_section(self) -> str:
-        """构建第三层：修复要求文本。子类可重写以自定义修复策略。"""
-        return self.REPAIR_REQUIREMENT
+        """构建第三层：修复要求文本（步骤14参数化，从 template_config 读取）。"""
+        tc = get_template_config()
+        numbered = "\n".join(f"{i}. {c}" for i, c in enumerate(tc.fix_repair_requirements, 1))
+        return f"修复要求：\n{numbered}"
 
     # --------------------------------------------------------
     # 动态填充部分构建方法
@@ -281,12 +278,13 @@ class FeedbackBuilder:
                 lines.append("")
                 lines.append("失败用例详情: 无（可能是收集阶段报错）")
 
-            # 原始输出（截断过长的输出）
+            # 原始输出（步骤14：截断阈值统一读 template_config）
+            tc = get_template_config()
             raw = error_log.get("raw_output", "")
             if raw:
-                # 最多取 2000 字符，避免提示词过长
-                truncated = raw[:2000]
-                if len(raw) > 2000:
+                max_chars = tc.error_log_raw_max_chars
+                truncated = raw[:max_chars]
+                if len(raw) > max_chars:
                     truncated += "\n...(输出已截断)"
                 lines.append("")
                 lines.append("原始 pytest 输出：")
@@ -297,7 +295,7 @@ class FeedbackBuilder:
             if raw_err:
                 lines.append("")
                 lines.append("stderr 输出：")
-                lines.append(raw_err[:1000])
+                lines.append(raw_err[:tc.error_log_stderr_max_chars])
 
             return "\n".join(lines)
 
@@ -366,20 +364,8 @@ class FeedbackBuilder:
 
     # --------------------------------------------------------
     # 步骤12扩展：运行失败修复模板（含行号锚定 + 错误码标注）
+    # 角色话术与约束列表从 template_config 读取（role_fix / fix_output_constraints）
     # --------------------------------------------------------
-    FIX_ROLE_PROMPT: str = (
-        "你是一个 Python 单元测试修复专家。"
-        "当前生成的测试代码执行失败，请根据下方错误信息修复测试代码。"
-    )
-
-    FIX_OUTPUT_CONSTRAINT: str = (
-        "要求：\n"
-        "1. 只输出修复后的完整测试代码，不要包含解释性文字\n"
-        "2. 保持原有测试结构不变，只修改导致失败的部分\n"
-        "3. 不要引入被测代码之外的额外依赖\n"
-        "4. 修复后的代码必须能通过 pytest 执行"
-    )
-
     def build_fix_prompt(
         self,
         test_code: str,
@@ -459,20 +445,8 @@ class FeedbackBuilder:
 
     # --------------------------------------------------------
     # 步骤12扩展：覆盖率不足补充模板
+    # 角色话术与约束列表从 template_config 读取（role_coverage / coverage_output_constraints）
     # --------------------------------------------------------
-    COVERAGE_ROLE_PROMPT: str = (
-        "你是一个 Python 单元测试增强专家。"
-        "当前测试代码的覆盖率未达到目标，请补充测试用例以覆盖未覆盖的代码路径。"
-    )
-
-    COVERAGE_OUTPUT_CONSTRAINT: str = (
-        "要求：\n"
-        "1. 只输出新增的测试函数代码，不要重复已有测试\n"
-        "2. 每个未覆盖的分支至少生成一个测试用例\n"
-        "3. 新增测试必须能通过 pytest 执行\n"
-        "4. 不要引入额外依赖"
-    )
-
     def build_coverage_prompt(
         self,
         test_code: str,
@@ -539,22 +513,8 @@ class FeedbackBuilder:
 
     # --------------------------------------------------------
     # 步骤13扩展：变异反馈模板（对应变更10缺陷注入口径）
+    # 角色话术与约束列表从 template_config 读取（role_mutation / mutation_output_constraints）
     # --------------------------------------------------------
-    MUTATION_ROLE_PROMPT: str = (
-        "你是一个 Python 单元测试增强专家，专精于变异测试。"
-        "当前测试用例未能杀死一个变异体（即变异后的代码仍能通过测试），"
-        "请分析变异体的语义差异并生成新的测试用例来杀死它。"
-    )
-
-    MUTATION_OUTPUT_CONSTRAINT: str = (
-        "要求：\n"
-        "1. 只输出新增的测试函数代码，不要修改已有测试\n"
-        "2. 新测试必须能区分原始代码和变异代码的执行结果（即杀死变异体）\n"
-        "3. 针对变异位置的逻辑分支设计断言\n"
-        "4. 不要引入额外依赖\n"
-        "5. 如果变异体是等价变异体（语义不变），输出 \"# EQUIVALENT_MUTANT\" 并说明原因"
-    )
-
     def build_mutation_prompt(
         self,
         test_code: str,

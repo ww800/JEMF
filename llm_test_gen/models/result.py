@@ -120,7 +120,10 @@ class MutationTestSummary(BaseModel):
     survived_count: int = Field(description="存活变异体数（测试通过）")
     error_count: int = Field(description="执行出错的变异体数（语法错/运行异常，非杀死也非存活）")
     mutation_score: float = Field(
-        description="变异杀死率 MS = killed / total × 100%（变更10：不做等价变异体排除）"
+        description="变异杀死率 MS = killed / total × 100%（变更10：不做等价变异体排除；"
+        "抽样开启时 total 为实际执行的抽样数）"
     )
     results: list[MutationInfo] = Field(description="更新 kill_status 后的完整变异体列表")
     execution_time_ms: float = Field(default=0.0, description="总执行耗时（毫秒）")
+    sampling_enabled: bool = Field(default=False, description="本轮回合是否启用了变异体抽样（步骤21）")
+    full_mutant_count: int = Field(default=0, description="抽样前的变异体总数（未抽样时等于 total_mutants）")
