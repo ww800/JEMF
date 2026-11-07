@@ -251,10 +251,19 @@ class Recorder:
     # --------------------------------------------------------
     # 5. 运行汇总
     # --------------------------------------------------------
-    def save_run_record(self, run: RunRecord) -> Path:
-        """将 RunRecord 写入 run.json（运行结束时的汇总）"""
+    def save_run_record(self, run: RunRecord, filename: str | None = None) -> Path:
+        """
+        将 RunRecord 写入运行目录（运行结束时的汇总）。
+
+        参数:
+            run: RunRecord 实例
+            filename: 可选文件名；None 时保持旧行为写入 run.json。
+                多样本共享同一 run_id 时可传 `samples/<sample_id>.json`，
+                避免样本汇总互相覆盖。
+        """
         run_dir = self.get_run_dir(run.run_id)
         run_dir.mkdir(parents=True, exist_ok=True)
-        path = run_dir / "run.json"
+        path = run_dir / (filename or "run.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(to_json(run, indent=2), encoding="utf-8")
         return path

@@ -60,7 +60,9 @@ def extract_method_source(
     source = target_file.read_text(encoding="utf-8")
     lines = source.splitlines()
     tree = ast.parse(source)
-    wanted_class, wanted_method = (method.split(".", 1) + [None])[:2]
+    parts = method.split(".", 1)
+    wanted_class = parts[0] if len(parts) == 2 else None
+    wanted_method = parts[-1]
 
     found = None
     class_name = None

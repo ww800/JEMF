@@ -51,6 +51,11 @@ class RoundRecord(BaseModel):
     raw_response_path: Optional[str] = Field(default=None, description="原始 LLM 响应文件路径")
     status: str = Field(default="running", description="本轮状态：success / failed / timeout / budget_exhausted")
     fail_reason: Optional[str] = Field(default=None, description="失败原因（结构化错误码或说明）")
+    # ---- 步骤 33～42：阶段三可追溯字段（可选，默认值保持旧行为） ----
+    prompt_mode: str = Field(default="", description="本轮使用的 Prompt 模式（zero_shot / cot / not_applicable）")
+    route_rule: Optional[str] = Field(default=None, description="本轮命中的路由规则：R1 / R2 / R3 / R4")
+    route_resolution: Optional[str] = Field(default=None, description="R3 冲突消解方向")
+    route_rationale: str = Field(default="", description="路由判定依据（供论文路由分布统计）")
 
 
 class RunRecord(BaseModel):
@@ -64,3 +69,6 @@ class RunRecord(BaseModel):
     started_at: str = Field(description="开始时间（ISO 格式）")
     finished_at: Optional[str] = Field(default=None, description="结束时间（ISO 格式）")
     status: str = Field(default="running", description="运行状态：running / completed / failed / aborted")
+    # ---- 步骤 33～42：阶段三可追溯字段（可选，默认值保持旧行为） ----
+    approx_sota: bool = Field(default=False, description="是否为外部同类方法的机制近似实现（B7）")
+    prompt_mode: str = Field(default="", description="本次运行使用的 Prompt 模式")

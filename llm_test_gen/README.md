@@ -2,7 +2,7 @@
 
 基于大模型反馈闭环的 Python 单元测试自动生成与评估工具：自动生成测试 → 执行验证 → 双通道反馈精化（执行反馈 / 变异反馈）→ 幻觉过滤 → 覆盖—变异—规模联合筛选。
 
-项目按《实验步骤_最终版》的 **67 步**流程推进，当前已完成 **步骤 1～32**（阶段一 + 阶段二全部模块）。
+项目按《实验步骤_最终版》的 **67 步**流程推进，当前已完成 **步骤 1～42**（阶段一、二、三），8 组基线 B1～B8 可在统一入口下运行。
 
 ## 完成度总览
 
@@ -10,7 +10,7 @@
 |---|---|---|
 | 一　基础设施与最小闭环 | 1～8 | ✅ 完成 |
 | 二　核心能力模块 | 9～32 | ✅ 完成（解析 9-11 / Prompt 12-14 / 执行反馈 15-19 / 变异反馈 20-24 / 幻觉过滤 25-29 / 联合筛选 30-32） |
-| 三　流程整合与 8 组基线 | 33～42 | 🚧 待实现（`core/pipeline.py` 为占位） |
+| 三　流程整合与 8 组基线 | 33～42 | ✅ 完成（主流程状态机 + R1～R4 路由 + B1～B8 + 统一编排入口） |
 | 四　评测集构建 | 43～47 | 🚧 待实现 |
 | 五　全量实验与统计 | 48～55 | 🚧 待实现 |
 | 六　消融与交叉验证 | 56～61 | 🚧 待实现 |
@@ -38,6 +38,11 @@
 | 14 | **幻觉过滤 H1～H4 + 六级规则**，H2 回流 | 25～29 | `hallucination_filter` |
 | 15 | **覆盖—变异—规模联合筛选（贪心）** | 30～32 | `selector` |
 | 16 | B5 / B6 命令行统一入口 | 19、24 | `scripts/run_baseline.py` |
+| 17 | **主流程状态机**（生成→过滤→验证→诊断→路由→精化→筛选） | 33、35 | `core/pipeline.py` |
+| 18 | **双通道启发式路由 R1～R4** | 34 | `core/router.py` |
+| 19 | **8 组基线 B1～B8**（同一 profile 表驱动） | 36～40 | `config/profiles.py` |
+| 20 | **统一实验编排入口**（批量 / 多种子 / 断点 / CSV） | 41 | `scripts/run_experiment.py` |
+| 21 | 阶段三离线验收（FakeLLM，5 方法 × 8 组） | 42 | `scripts/verify_phase3.py` |
 
 ## 项目结构（五层架构）
 
@@ -48,14 +53,17 @@ llm_test_gen/
 ├── config/                       # 配置层（集中管理，业务代码零硬编码）
 │   ├── config.py                 # ✅ Pydantic Settings（模型/迭代/过滤/筛选/路径）
 │   ├── constants.py              # ✅ 常量、变异算子、幻觉规则、默认阈值
-│   └── template_config.py        # ✅ 步骤14：约束/阈值/话术/开关集中配置
+│   ├── template_config.py        # ✅ 步骤14：约束/阈值/话术/开关集中配置
+│   └── profiles.py               # ✅ 步骤33-42：B1～B8 唯一配置表 + 统一择优权重
 │
 ├── core/                         # 核心流程层
 │   ├── test_runner.py            # ✅ pytest 封装与结果解析（subprocess）
 │   ├── recorder.py               # ✅ 步骤8：运行目录、JSONL 记录、断点续跑
 │   ├── execution_loop.py         # ✅ 步骤18-19：执行反馈闭环（B5）
 │   ├── mutation_loop.py          # ✅ 步骤24：变异反馈闭环（B6）
-│   └── pipeline.py               # 🚧 步骤33：主流程状态机
+│   ├── router.py                 # ✅ 步骤34：双通道启发式路由 R1～R4
+│   ├── metrics.py                # ✅ 步骤41-42：八组共用的统一指标函数
+│   └── pipeline.py               # ✅ 步骤33/35：主流程状态机（B8 全流程）
 │
 ├── models/                       # 数据模型层
 │   ├── context.py                # ✅ FunctionContext / BranchInfo / RaiseInfo
@@ -75,14 +83,18 @@ llm_test_gen/
 │   ├── mutation_tester.py        # ✅ 步骤21-22：注入执行、抽样、超时
 │   ├── mutation_feedback.py      # ✅ 步骤23
 │   ├── hallucination_filter.py   # ✅ 步骤25-29：H1～H4 + 六级规则
-│   └── selector.py               # ✅ 步骤30-32：联合筛选
+│   ├── selector.py               # ✅ 步骤30-32：联合筛选
+│   ├── pynguin_runner.py         # ✅ 步骤38：B3 Pynguin 生成与结果转换
+│   └── manual_test_loader.py     # ✅ 步骤39：B4 人工测试加载
 │
 ├── utils/
 │   ├── logger.py                 # ✅ 步骤8：统一日志（控制台 + 文件）
 │   └── helpers.py                # ✅ 步骤8：安全文件名、时间戳、JSON 兜底
 │
 ├── scripts/
-│   ├── run_baseline.py           # ✅ B5 / B6 运行入口
+│   ├── run_baseline.py           # ✅ B5 / B6 单独运行入口
+│   ├── run_experiment.py         # ✅ 步骤41：B1～B8 统一编排入口
+│   ├── verify_phase3.py          # ✅ 步骤42：阶段三离线验收（FakeLLM）
 │   ├── verify_modules_1_2.py     # ✅ 解析模块验收
 │   ├── verify_modules_3_4.py     # ✅ 执行 / 变异模块验收
 │   ├── verify_modules_5_6.py     # ✅ 过滤 / 筛选模块验收
@@ -127,13 +139,44 @@ python -m scripts.verify_modules_1_2      # 解析模块
 python -m scripts.verify_modules_3_4      # 执行 / 变异模块
 python -m scripts.verify_modules_5_6      # 幻觉过滤 / 联合筛选
 python -m scripts.verify_steps_1_24       # 配置 / 记录 / 缓存 / 错误码 / 日志
+python -m scripts.verify_phase3           # 主流程 / 路由 / B1～B8 全流程
 ```
 
-四个脚本均为离线运行（不调 LLM、不联网），全部通过时退出码为 0。
+五个脚本均为离线运行（不调 LLM、不联网），全部通过时退出码为 0。
 
 > 注意：`verify_modules_3_4.py` 直接以脚本方式运行会因包路径报 `ModuleNotFoundError`，属于既有的 `sys.path` 问题，统一用 `python -m` 方式运行。
 
-### 运行 B5 / B6 基线
+### 运行 B1～B8 实验
+
+```bash
+# 单样本
+python -m scripts.run_experiment --config B8 --target-file path/to/module.py --method func_name --seed 42
+
+# 批量 + 多种子
+python -m scripts.run_experiment --config B8 --samples samples.csv --seeds 42,2024,2025
+
+# 只打印将要执行的任务清单
+python -m scripts.run_experiment --config B1 --samples samples.csv --dry-run
+```
+
+八组配置：
+
+| 组 | 含义 | 开启内容 |
+|---|---|---|
+| B1 | Zero-shot | 单轮生成，无反馈 / 过滤 / 筛选 |
+| B2 | CoT | 同 B1，仅初始 Prompt 加思维链引导 |
+| B3 | Pynguin | 外部工具生成，不调 LLM（TC=0） |
+| B4 | 人工测试上界 | 读取 `data/manual_tests/`，不调 LLM（TC=0） |
+| B5 | 仅执行反馈 | 执行闭环（≤5 轮） |
+| B6 | 仅变异反馈 | 变异闭环（≤3 轮） |
+| B7 | MuTAP 式 | 变异闭环近似实现，`approx_sota=True` |
+| B8 | 本文完整方法 | 过滤 + 双通道路由 + 执行/变异闭环 + 联合筛选（总轮次≤8） |
+
+- 八组共用同一评测集、同一模型、同一种子、同一指标函数、同一变异体池
+- **多轮择优统一采用四指标等权（SC/BC/ER/MS 各 0.25）**，不因组而异
+- 结果按样本落盘并汇总为 CSV，支持断点续跑与 `--force` 强制重跑
+
+### 运行 B5 / B6 单独入口
 
 ```bash
 python -m scripts.run_baseline --config B5 --target-file path/to/module.py --method func_name
@@ -399,6 +442,67 @@ s.t. Σci·xi ≤ B
 
 贪心策略：每轮选 `g_i / c̃_i` 最大的候选（边际收益 / 归一化成本），逐步累积，而不是算总分排序砍低分。
 
+### 11. 主流程状态机（步骤 33 / 35）
+
+```python
+from core.pipeline import Pipeline
+
+pipeline = Pipeline(target_code=code, sample=sample, config_name="B8", seed=42)
+result = pipeline.run(initial_test_code=None)
+
+result.status            # completed / failed / skipped
+result.rounds            # 本样本产生的 RoundRecord 数
+result.final_metrics     # SC / BC / ER / MS / HR / TC
+result.route_decisions   # 每轮的路由决策（供论文统计路由分布）
+result.stage_history     # 各阶段耗时与状态
+result.approx_sota       # B7 为 True
+```
+
+流程固定为：`初始生成 → 静态过滤 → 执行验证 → 错误诊断 → 路由 → 精化 → 终态过滤 → 联合筛选 → 记录`。
+每个样本是独立的执行单元，异常会被捕获并记为 `failed`，不会中断整批实验；`Recorder` 按 `run_id + sample_id + config_name` 判断是否已完成。
+
+### 12. 双通道启发式路由（步骤 34）
+
+```python
+from core.router import Router
+
+decision = Router.route(
+    test_result,                  # TestRunner.run_target_code() 的返回字典
+    alive_mutants=alive,          # 本轮存活变异体
+    covered_lines=covered_lines,  # 本轮有效测试覆盖的行号集合
+)
+decision.route       # execution / mutation / none
+decision.rule        # R1 / R2 / R3 / R4
+decision.resolution  # R3 冲突消解结果
+decision.rationale   # 判定依据（写日志与论文）
+```
+
+| 规则 | 条件 | 结论 |
+|---|---|---|
+| R1 | 出现 SyntaxError / ImportError / AttributeError / NonExistentAPI | 执行通道 |
+| R2 | 全部通过，或失败全为 AssertionError，且存在存活变异体 | 变异通道 |
+| R3 | R1 与 R2 同时成立 | 硬错误优先；若失败全为 AssertionError 且存活变异体在已覆盖行 → 变异优先 |
+| R4 | 均不满足 | 终止精化（`none`），进入筛选 |
+
+路由是纯函数，不依赖 LLM，可单测。
+
+### 13. 8 组基线与统一入口（步骤 36～42）
+
+八组配置只在 `config/profiles.py` 中定义，**开关组合是唯一差异**：
+
+- B1 Zero-shot / B2 CoT / B3 Pynguin / B4 人工上界 / B5 仅执行反馈 / B6 仅变异反馈 / B7 MuTAP 式 / B8 完整方法
+- 评测集、模型、种子、指标函数、变异体池全部固定
+- 多轮择优统一用 `UNIFIED_SCORE_WEIGHTS`（四指标等权），避免"择优标准因组而异"
+- B3 / B4 缺失环境时返回 `skipped`，不中断整批；B7 标记 `approx_sota=True`；B4 标记 `primary_comparison=False`
+
+```python
+from config.profiles import PROFILES, UNIFIED_SCORE_WEIGHTS
+from core.metrics import MetricEvaluator
+
+profile = PROFILES["B8"]
+evaluator = MetricEvaluator()      # 八组共用同一指标计算
+```
+
 ---
 
 ## 已知限制
@@ -408,13 +512,13 @@ s.t. Σci·xi ≤ B
 3. 规则 4 对"从被测模块导入符号"的语句放行，不做跨模块依赖分析。
 4. 规则 6 默认将 URL 判为虚构资源，仅放行 localhost / 127.0.0.1。
 5. 过滤节约率 ρ 目前按测试代码字符数粗估，非真实 Token 计量，接真实记账后可复算。
-6. `core/pipeline.py` 尚未实现，B5 / B6 目前只能分别通过 `run_baseline.py` 调用。
+6. B3（Pynguin）与 B4（人工测试）依赖外部环境或 `data/manual_tests/` 目录，缺失时只能得到 `skipped`，需在阶段四补齐数据后重跑。
+7. `verify_phase3.py` 为控制离线耗时，把每个玩具方法的变异体缩为 1 个并下调轮次上限；该缩减对八组完全一致，不影响同口径，但其数值不能用作论文结论。
+8. 路由的"存活变异体位于已覆盖行"依赖变异结果中的行号文本；若变异器改变 location 格式需同步调整解析。
+9. B4 是效果上界参考，`primary_comparison=False`，不参与显著性检验。
 
 ## 后续阶段规划
 
-- 步骤 33～35：主流程状态机、R1～R4 启发式路由、B8 全流程串联
-- 步骤 36～41：B1 Zero-shot、B2 CoT、B3 Pynguin、B4 人工上界、B7 MuTAP 式、统一实验编排入口
-- 步骤 42：5 方法 × 8 组预实验（里程碑 M2）
 - 步骤 43～47：6 个项目、120 个方法分层抽样与真值标注（里程碑 M3）
 - 步骤 48～55：全量实验、双口径汇总、失败归因、分组统计、统计检验（里程碑 M4 / M5）
 - 步骤 56～61：消融、参数敏感性、mutmut 交叉验证
