@@ -65,6 +65,9 @@ def valid_line_numbers(target_code: str) -> set[int]:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
+        # 模块级 import 为方法可执行而补入，不属于被测逻辑行，避免稀释 SC 分母
+        if stripped.startswith(("import ", "from ")):
+            continue
         if stripped in ('"""', "'''"):
             continue
         all_lines.add(index)

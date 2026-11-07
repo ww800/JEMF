@@ -436,7 +436,13 @@ class CoverageAnalyzer:
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                     called_funcs.add(node.func.id)
             if called_funcs:
-                import_line = f"from {target_name} import {', '.join(sorted(called_funcs))}"
+                named = ", ".join(sorted(called_funcs))
+                # 同时 import *：被测模块的模块级符号（如 sqlparse / T / recurse）
+                # 常被生成用例直接引用，仅按调用名导入会导致 NameError
+                import_line = (
+                    f"from {target_name} import {named}\n"
+                    f"from {target_name} import *  # noqa: F401,F403"
+                )
                 return import_line + "\n" + test_code
         except SyntaxError:
             # 测试代码本身语法错（LLM 生成失败），走兜底 import

@@ -124,9 +124,9 @@ class ModelConfig(BaseModel):
         description="单方法 Token 预算（跨轮次累计，耗尽即终止迭代）",
     )
     timeout: int = Field(
-        default=60,
+        default=300,
         gt=0,
-        description="请求超时时间（秒）",
+        description="请求超时时间（秒）；本地小模型单次生成常超过 60s，默认放宽",
     )
     enable_response_cache: bool = Field(
         default=True,
@@ -320,7 +320,7 @@ def get_settings() -> Settings:
             temperature=_env_float("LLM_TEMPERATURE", DEFAULT_TEMPERATURE),
             max_tokens=_env_int("LLM_MAX_TOKENS", 2048),
             max_token_budget=_env_int("LLM_MAX_TOKEN_BUDGET", MAX_TOKEN_BUDGET),
-            timeout=_env_int("LLM_TIMEOUT", 60),
+            timeout=_env_int("LLM_TIMEOUT", 300),
             enable_response_cache=_env_bool("LLM_ENABLE_RESPONSE_CACHE", True),
         ),
         iteration=IterationConfig(

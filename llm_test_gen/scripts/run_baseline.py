@@ -45,6 +45,14 @@ logger = get_logger(__name__)
 # ============================================================
 # 1. 源码定位
 # ============================================================
+def _detect_project_root(target_file: Path) -> Path:
+    """向上回溯到不含 __init__.py 的目录，作为被测项目的 import 根目录"""
+    current = target_file.parent.resolve()
+    while (current / "__init__.py").exists() and current.parent != current:
+        current = current.parent
+    return current
+
+
 def extract_method_source(
     target_file: Path, method: str
 ) -> tuple[str, SampleRecord]:
@@ -119,7 +127,50 @@ def extract_method_source(
         complexity_level=level,
         function_type=ftype,
     )
-    return method_source, sample
+
+    # 补入模块级 import：方法体与装饰器（如 @recurse(sql.Over)）常引用模块内符号，
+    # 仅拼接方法本身会导致 NameError（收集阶段直接报错），进而无法执行任何用例
+    header_imports = [
+        segment
+        for segment in (
+            ast.get_source_segment(source, node)
+            for node in tree.body
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+        )
+        if segment
+    ]
+    code_context = method_source
+    if header_imports:
+        # 首行把项目根目录加入 sys.path：拼接后的临时文件位于 outputs/，
+        # 默认无法 import 被测项目（如 sqlparse），会导致收集阶段 ModuleNotFoundError
+        project_root = _detect_project_root(target_file)
+        bootstrap = (
+            "import sys as _jemf_sys; "
+            f"_jemf_sys.path.insert(0, r'{project_root}') "
+            f"if r'{project_root}' not in _jemf_sys.path else None"
+        )
+        header_lines = [bootstrap]
+        # 补充顶层包 import：生成用例常直接写 sqlparse.xxx / click.xxx
+        top_package = _detect_top_package(target_file, project_root)
+        if top_package:
+            header_lines.append(f"import {top_package}")
+        header_lines.extend(header_imports)
+        code_context = "\n".join(header_lines) + "\n\n" + method_source
+    return code_context, sample
+
+
+def _detect_top_package(target_file: Path, project_root: Path) -> str:
+    """返回被测文件所属顶层包名（如 sqlparse），无法判定时返回空串"""
+    try:
+        parts = target_file.resolve().relative_to(project_root).parts
+    except ValueError:
+        return ""
+    if len(parts) < 2:
+        return ""
+    name = parts[0]
+    if not name.isidentifier():
+        return ""
+    return name
 
 
 # ============================================================

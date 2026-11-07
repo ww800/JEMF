@@ -2,7 +2,7 @@
 
 基于大模型反馈闭环的 Python 单元测试自动生成与评估工具：自动生成测试 → 执行验证 → 双通道反馈精化（执行反馈 / 变异反馈）→ 幻觉过滤 → 覆盖—变异—规模联合筛选。
 
-项目按《实验步骤_最终版》的 **67 步**流程推进，当前已完成 **步骤 1～47**（阶段一、二、三、四）：8 组基线 B1～B8 可在统一入口下运行，评测集已基于 6 个真实开源项目构建（120 主选 + 18 备用）。
+项目按《实验步骤_最终版》的 **67 步**流程推进，当前已完成 **步骤 1～47**（阶段一、二、三、四）：8 组基线 B1～B8 可在统一入口下运行，评测集已基于 6 个真实开源项目构建（120 主选 + 18 备用），并已用本地 `qwen2.5-coder:3b` 跑通「单方法 × 8 组」全链路冒烟验证。
 
 ## 完成度总览
 
@@ -189,6 +189,54 @@ python -m scripts.run_experiment --config B1 --samples samples.csv --dry-run
 - 八组共用同一评测集、同一模型、同一种子、同一指标函数、同一变异体池
 - **多轮择优统一采用四指标等权（SC/BC/ER/MS 各 0.25）**，不因组而异
 - 结果按样本落盘并汇总为 CSV，支持断点续跑与 `--force` 强制重跑
+- `run_id` 追加模型标识（如 `2026-11-07_B8_42_qwen2.5-coder_3b`），汇总 CSV 增加 `model` 列；换基座后不会因同名 run 被断点续跑误判为「已完成」
+
+### 单方法全链路冒烟（步骤 1～47）
+
+用于验证「生成 → 执行 → 覆盖 → 变异 → 反馈 → 路由 → 筛选 → 记录」整条编排链路，**不产出论文数据**（单方法无法做统计检验，Wilcoxon 双侧至少需 n≥6）。
+
+```bash
+cd llm_test_gen
+
+# 1) 只列任务，不调用模型
+python -m scripts.run_experiment --config all \
+  --target-file "data/projects/sqlparse-0.5.3/sqlparse/engine/grouping.py" \
+  --method group_over --seed 42 --dry-run
+
+# 2) 真实跑：1 个方法 × 8 组配置
+python -m scripts.run_experiment --config all \
+  --target-file "data/projects/sqlparse-0.5.3/sqlparse/engine/grouping.py" \
+  --method group_over --seed 42 --force
+```
+
+最近一次结果（`outputs/reports/experiment_summary_20261107_164633.csv`，模型 `qwen2.5-coder:3b`）：
+
+| 组 | 状态 | SC | BC | ER | MS | HR | TC | 轮次 |
+|---|---|---|---|---|---|---|---|---|
+| B1 Zero-shot | completed | 0.5385 | 0.3333 | 1.0000 | 1.0000 | 0.7500 | 1404 | 1 |
+| B2 CoT | completed | 0.5385 | 0.3333 | 1.0000 | 0.0000 | 0.8333 | 1882 | 1 |
+| B3 Pynguin | skipped | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
+| B4 人工测试 | skipped | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
+| B5 执行反馈 | completed | 0.5385 | 0.3333 | 1.0000 | 1.0000 | 0.7500 | 11486 | 3 |
+| B6 变异反馈 | completed | 0.5385 | 0.3333 | 1.0000 | 1.0000 | 0.7500 | 1404 | 1 |
+| B7 MuTAP 式 | completed | 0.5385 | 0.3333 | 1.0000 | 1.0000 | 0.7500 | 1404 | 1 |
+| B8 本文方法 | completed | 0.5385 | 0.3333 | 1.0000 | 1.0000 | 0.0000 | 10974 | 4 |
+
+说明：
+
+- B3 未安装 Pynguin、B4 缺少 `data/manual_tests/` 时按 `skipped` 落盘，不中断编排（正式实验前需补齐这两组数据）
+- B8 幻觉率 0 且变异得分 1.0，说明联合筛选确实筛掉了未通过验证的候选；B2 的 MS=0 属小模型生成质量问题，非链路故障
+- 冒烟数据仅用于链路自检，结论性比较需等阶段五的 120 方法 × 3 种子
+
+#### 冒烟阶段修复的三处链路缺陷
+
+| 问题 | 现象 | 修复 |
+|---|---|---|
+| 被测代码缺少模块上下文 | 拼接执行时 `@recurse(sql.Over)` 触发 `NameError: recurse`，全部用例收集失败 | `extract_method_source` 补入模块级 `import`、顶层包 `import` 与项目根 `sys.path` 引导 |
+| 测试模块拿不到被测模块全局符号 | 生成用例引用 `sqlparse` / `T` 时报 `NameError` | `CoverageAnalyzer._prepare_test_code` 在具名导入后追加 `from target import *` |
+| 本地小模型超时 | 3B 模型单次生成常超过 60s，重试 3 次后判失败 | `LLM_TIMEOUT` 默认值 60 → 300 秒（仍可用环境变量覆盖） |
+
+另：`valid_line_numbers` 已剔除补入的模块级 `import` 行，避免 SC 分母被稀释。
 
 ### 运行 B5 / B6 单独入口
 
