@@ -2,7 +2,7 @@
 
 基于大模型反馈闭环的 Python 单元测试自动生成与评估工具：自动生成测试 → 执行验证 → 双通道反馈精化（执行反馈 / 变异反馈）→ 幻觉过滤 → 覆盖—变异—规模联合筛选。
 
-项目按《实验步骤_最终版》的 **67 步**流程推进，当前已完成 **步骤 1～54**（阶段一～四全部完成，阶段五代码就绪）：8 组基线 B1～B8 可在统一入口下运行，评测集已基于 6 个真实开源项目构建（120 主选 + 18 备用），并已用本地 `qwen2.5-coder:3b` 跑通「单方法 × 8 组」全链路冒烟验证；受控缺陷集、多维批量开关、汇总/统计检验/成本分析脚本全部就绪——**步骤 49 全量运行待执行**，步骤 55 待真实数据。
+项目按《实验步骤_最终版》的 **67 步**流程推进，当前已完成 **步骤 1～59**（阶段一～五全部完成，阶段六 56～59 代码完成）：8 组基线 + 2 组消融（B9/B10）可在统一入口下运行，评测集已基于 6 个真实开源项目构建（120 主选 + 18 备用），并已用本地 `qwen2.5-coder:3b` 跑通「单方法 × 8 组」全链路冒烟验证；受控缺陷集、多维批量开关、汇总/统计检验/成本分析、消融/贡献分解/敏感性脚本全部就绪——**步骤 49 全量运行待执行**，步骤 55/61 待真实数据，步骤 60（mutmut 交叉验证）暂缓。
 
 ## 完成度总览
 
@@ -14,7 +14,7 @@
 | 四　评测集构建 | 43～47 | ✅ 完成（项目初选 → 可行性验证 → 方法提取 → 分层抽样 120 → 真值标注草案） |
 | 五　全量实验与统计 | 48～54 | ✅ 代码完成（缺陷集 / 批量开关 / 汇总 / 检验 / 成本）；49 全量运行待执行 |
 | 五　论文结果填充 | 55 | 🚧 待真实数据 |
-| 六　消融与交叉验证 | 56～61 | 🚧 待实现 |
+| 六　消融与交叉验证 | 56～59 | ✅ 代码完成（B9/B10 消融 / 贡献分解 / α 敏感性）；60 暂缓，61 待数据 |
 | 七　成果输出与合规 | 62～67 | 🚧 待实现 |
 
 > 步骤编号以 `e:\files\llm-test-generator\实验步骤_最终版.md` 为准，本文档统一使用该编号。
@@ -56,6 +56,9 @@
 | 31 | **双口径汇总 + 失败归因 + 分组统计** | 50～52 | `scripts/aggregate_results.py` |
 | 32 | **Wilcoxon + Cliff's δ + Holm-Bonferroni**（B4 不进检验） | 53 | `scripts/statistical_tests.py` |
 | 33 | **成本分析**（TC / 每 1pp MS 的 token / 节约率 ρ） | 54 | `scripts/cost_analysis.py` |
+| 34 | **消融配置 B9（w/o HF）/ B10（w/o 筛选）**，派生自 B8 | 56～57 | `config/profiles.py` |
+| 35 | **贡献分解**（B8 相对 B7 的增益拆为 HF/筛选/调度三块） | 58 | `scripts/contribution_decomp.py` |
+| 36 | **α 参数敏感性扫描** + 调度规则敏感性（monkeypatch 扩展点） | 59 | `scripts/run_sensitivity.py` |
 
 ## 项目结构（五层架构）
 
@@ -120,9 +123,12 @@ llm_test_gen/
 │   ├── aggregate_results.py      # ✅ 步骤50-52：双口径汇总 / 失败归因 / 分组统计
 │   ├── statistical_tests.py      # ✅ 步骤53：Wilcoxon + Cliff's δ + Holm 校正
 │   ├── cost_analysis.py          # ✅ 步骤54：成本分析
+│   ├── contribution_decomp.py    # ✅ 步骤58：贡献分解（HF / 筛选 / 调度）
+│   ├── run_sensitivity.py        # ✅ 步骤59：α 扫描 + 调度规则敏感性
 │   ├── verify_phase3.py          # ✅ 步骤42：阶段三离线验收（FakeLLM）
 │   ├── verify_phase4.py          # ✅ 步骤43-47：阶段四离线验收
 │   ├── verify_phase5.py          # ✅ 步骤48-54：阶段五离线验收（43 项）
+│   └── verify_phase6.py          # ✅ 步骤56-59：阶段六离线验收（35 项）
 │   ├── verify_modules_1_2.py     # ✅ 解析模块验收
 │   ├── verify_modules_3_4.py     # ✅ 执行 / 变异模块验收
 │   ├── verify_modules_5_6.py     # ✅ 过滤 / 筛选模块验收
@@ -171,9 +177,10 @@ python -m scripts.verify_steps_1_24       # 配置 / 记录 / 缓存 / 错误码
 python -m scripts.verify_phase3           # 主流程 / 路由 / B1～B8 全流程
 python -m scripts.verify_phase4           # 评测集构建 / 分层抽样 / 标注 / 单方法 Pipeline
 python -m scripts.verify_phase5           # 缺陷注入 / DR-F1 / 批量开关 / 汇总 / 检验 / 成本
+python -m scripts.verify_phase6           # 消融 B9/B10 / 贡献分解 / α 敏感性 / 调度规则敏感性
 ```
 
-七个脚本均为离线运行（不调 LLM、不联网），全部通过时退出码为 0。
+八个脚本均为离线运行（不调 LLM、不联网），全部通过时退出码为 0。
 
 > 注意：`verify_modules_3_4.py` 直接以脚本方式运行会因包路径报 `ModuleNotFoundError`，属于既有的 `sys.path` 问题，统一用 `python -m` 方式运行。
 
@@ -351,6 +358,28 @@ python -m scripts.cost_analysis                     # cost_analysis.csv（TC / �
 - 双口径汇总：全样本 + 仅 `status=completed` 成功样本
 - 统计检验：配对单位 = 同一 sample_id 的 3 种子均值；Wilcoxon 双侧 + Cliff's δ + Holm-Bonferroni 校正；B4 人工上界自动排除；方差为 0 或样本不足时如实记录 skipped
 - 分组边界：cc ≤5 / 5-10 / >10；loc ≤10 / ≤25 / >25（`EXP_LOC_*` 可覆盖）
+
+### 消融、贡献分解与敏感性（步骤 56～59）
+
+```bash
+# 消融：B9（关幻觉过滤）/ B10（关联合筛选），与 B8 同口径跑
+python -m scripts.run_experiment --config B9 --limit 20
+python -m scripts.run_experiment --config B10 --limit 20
+
+# 贡献分解：B8 相对 B7 的增益拆为 HF / 联合筛选 / 调度三块
+python -m scripts.contribution_decomp
+
+# α 敏感性扫描（同一样本 × α∈{0.2..0.6}，子进程隔离 RUNS_DIR）
+python -m scripts.run_sensitivity --limit 5 --dry-run
+python -m scripts.run_sensitivity --sample-ids s1,s2 --alphas 0.2,0.3,0.4,0.5,0.6
+
+# 调度规则敏感性演示（monkeypatch HARD_ERROR_CODES）
+python -m scripts.run_sensitivity --hard-error-set "SyntaxError,ImportError" --dry-run
+```
+
+- **B9 / B10 派生自 B8**：B9 仅 `enable_filter=False`，B10 仅 `enable_joint_selection=False`，其余开关与 B8 一致；`primary_comparison=False`，自动排除在主对比显著性检验之外
+- 贡献分解口径：`total_gain = MS_B8 − MS_B7`；`hf = MS_B8 − MS_B9`；`selection = MS_B8 − MS_B10`；`routing = total_gain − hf − selection`（残差归因于调度/双反馈协同，论文需说明为加减分解的近似归因）
+- α 扫描通过子进程设 `SELECT_ALPHA` 环境变量实现，各 α 记录分到 `outputs/runs_sensitivity/alpha_<α>/` 隔离，避免 run_id 冲突
 
 EXP_* 开关（`config/experiment.py`，`.env` 可覆盖）：
 
@@ -698,10 +727,12 @@ evaluator = MetricEvaluator()      # 八组共用同一指标计算
 14. 真实代码可注入覆盖率约 27/120：多数简单方法没有守卫分支 / raise / 带变量边界的比较；`build_defect_set` 采用分层轮询跳过不可注入样本并记入 manifest 的 `skipped`，论文附表用实际注入分布。
 15. 幻觉过滤节约率 ρ：当前运行记录未带过滤统计字段，`cost_analysis` 如实标记 `unavailable`；后续记录携带该字段时自动汇总。
 16. Holm 校正只对成功检验的子集进行（skipped 不计入 m），小样本演示数据中校正后 p 值偏大属正常数学行为。
+17. 步骤 60（mutmut 交叉验证）暂缓：需 WSL2 + mutmut 环境，当前不实现；若后续补做，算子等价性结论需在威胁小节如实说明。
+18. 贡献分解的 `routing_contrib` 为残差项，存在 HF 与筛选的交互效应时不完全等于"纯调度贡献"，论文需注明是加减分解的近似归因。
 
 ## 后续阶段规划
 
 - 步骤 49：执行全量批量运行（代码与开关就绪，模型选定后一键跑；里程碑 M4）
 - 步骤 55：论文结果章节填充（待真实数据；里程碑 M5）
-- 步骤 56～61：消融、参数敏感性、mutmut 交叉验证
+- 步骤 61：多基座稳定性（换模型重跑，无新代码，待经费）
 - 步骤 62～67：Demo、图表、开源仓库、论文整合与投稿自查（里程碑 M6）

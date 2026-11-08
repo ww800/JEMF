@@ -255,6 +255,46 @@ PROFILES: Dict[str, ProfileConfig] = {
         h2_reinforce_header=H2_REINFORCE_HEADER,
         score_weights=dict(UNIFIED_SCORE_WEIGHTS),
     ),
+    # ---- 步骤 56/57：阶段六消融配置（从 B8 派生，仅单开关不同） ----
+    # B9 = JEMF w/o HF：关闭幻觉过滤，其余开关与 B8 完全一致；
+    # primary_comparison=False → 不进主对比显著性检验，但进 summary 表。
+    "B9": ProfileConfig(
+        config_name="B9",
+        display_name="JEMF w/o HF",
+        description="消融 A：与 B8 完全相同，仅 enable_filter=False（关闭幻觉过滤）",
+        source="llm",
+        prompt_mode="zero_shot",
+        enable_filter=False,
+        enable_routing=True,
+        enable_execution_feedback=True,
+        enable_mutation_feedback=True,
+        enable_joint_selection=True,
+        h2_flag_feedback=True,
+        max_total_rounds=8,
+        mutation_feedback_mode="extended",
+        h2_reinforce_header=H2_REINFORCE_HEADER,
+        primary_comparison=False,
+        score_weights=dict(UNIFIED_SCORE_WEIGHTS),
+    ),
+    # B10 = JEMF w/o Selection：关闭联合筛选，其余开关与 B8 完全一致。
+    "B10": ProfileConfig(
+        config_name="B10",
+        display_name="JEMF w/o Selection",
+        description="消融 B：与 B8 完全相同，仅 enable_joint_selection=False（关闭联合筛选）",
+        source="llm",
+        prompt_mode="zero_shot",
+        enable_filter=True,
+        enable_routing=True,
+        enable_execution_feedback=True,
+        enable_mutation_feedback=True,
+        enable_joint_selection=False,
+        h2_flag_feedback=True,
+        max_total_rounds=8,
+        mutation_feedback_mode="extended",
+        h2_reinforce_header=H2_REINFORCE_HEADER,
+        primary_comparison=False,
+        score_weights=dict(UNIFIED_SCORE_WEIGHTS),
+    ),
 }
 
 
