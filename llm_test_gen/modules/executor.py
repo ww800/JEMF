@@ -303,6 +303,90 @@ def _module_level_names(target_file: str) -> set[str]:
     return names
 
 
+def executable_line_numbers(
+    code: str, line_range: tuple[int, int] | None = None
+) -> set[int]:
+    """
+    返回被测代码的可执行行号集合。
+
+    统计口径（八组配置统一）：
+    - 剔除空行、注释行；
+    - 剔除 import / from 语句（为方法可执行补入的头文件，不属于被测逻辑）；
+    - 剔除模块／函数／类的 docstring 文本行（coverage 不把文档字符串计入语句）。
+    只保留真正的语句行，避免 import 与 docstring 稀释语句覆盖率 SC。
+    """
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return set()
+
+    docstring_lines: set[int] = set()
+    import_lines: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            start = node.lineno
+            end = getattr(node, "end_lineno", start) or start
+            import_lines.update(range(start, end + 1))
+            continue
+        body = getattr(node, "body", None)
+        if not isinstance(body, list) or not body:
+            continue
+        first = body[0]
+        if (
+            isinstance(first, ast.Expr)
+            and isinstance(first.value, ast.Constant)
+            and isinstance(first.value.value, str)
+        ):
+            start = first.lineno
+            end = getattr(first, "end_lineno", start) or start
+            docstring_lines.update(range(start, end + 1))
+
+    valid: set[int] = set()
+    for index, line in enumerate(code.split("\n"), 1):
+        stripped = line.strip()
+        if index in docstring_lines or index in import_lines:
+            continue
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith(("import ", "from ")):
+            continue
+        valid.add(index)
+    if line_range is not None:
+        lo, hi = line_range
+        valid = {n for n in valid if lo <= n <= hi}
+    return valid
+
+
+def _import_roots(code: str) -> set[str]:
+    """返回代码顶层 import 的模块根名（如 more_itertools）"""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return set()
+    roots: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            roots.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            roots.add(node.module.split(".")[0])
+    return roots
+
+
+def _plain_import_aliases(code: str) -> dict[str, str]:
+    """收集 `import X as alias` 的 alias → 模块名映射"""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return {}
+    aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    aliases[alias.asname] = alias.name
+    return aliases
+
+
 class CoverageAnalyzer:
     """
     覆盖率统计与分支定位器（步骤17）。
@@ -473,7 +557,31 @@ class CoverageAnalyzer:
                 import_line = (
                     f"from {target_name} import {', '.join(named_funcs)}\n" + import_line
                 )
-            return import_line + "\n" + test_code
+            # 测试里若再次 import 真实模块（如 from more_itertools import unique），
+            # 会把被测副本覆盖成原实现，覆盖率就只统计到 import 行。
+            # 在测试代码末尾把被测符号与模块别名重新绑定回被测副本。
+            restore = [f"import {target_name} as _jemf_cov_target"]
+            for name in sorted(defined):
+                restore.append(f"{name} = _jemf_cov_target.{name}")
+            try:
+                target_source = Path(target_file).read_text(encoding="utf-8")
+                roots = _import_roots(target_source)
+                for alias, module in _plain_import_aliases(test_code).items():
+                    if (
+                        module.split(".")[0] in roots
+                        and module.split(".")[0] not in sys.stdlib_module_names
+                        and alias != "pytest"
+                    ):
+                        restore.append(f"{alias} = _jemf_cov_target")
+            except OSError:
+                pass
+            return (
+                import_line
+                + "\n"
+                + test_code
+                + "\n\n\n"
+                + "\n".join(restore)
+            )
         except SyntaxError:
             # 测试代码本身语法错（LLM 生成失败），走兜底 import
             pass
@@ -536,25 +644,9 @@ class CoverageAnalyzer:
                     covered_lines_set = set(data.lines(f) or [])
                     break
 
-            # 4. 计算有效行号集合（剔除空行和注释）
-            target_lines = target_code.strip().split("\n")
-            all_line_numbers: set[int] = set()
-            for i, line in enumerate(target_lines, 1):
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                if stripped.startswith("#"):
-                    continue
-                if stripped.startswith('"""') or stripped.startswith("'''"):
-                    # 简单三引号判断：只跳过整行都是三引号的行
-                    if stripped in ('"""', "'''"):
-                        continue
-                all_line_numbers.add(i)
-
-            # 整模块输入时只保留目标方法的行区间，与单方法口径对齐
-            if line_range is not None:
-                lo, hi = line_range
-                all_line_numbers = {n for n in all_line_numbers if lo <= n <= hi}
+            # 4. 计算有效行号集合（统一口径：剔除空行、注释、import、docstring）
+            target_lines = target_code.split("\n")
+            all_line_numbers = executable_line_numbers(target_code, line_range)
 
             covered_line_count = len(covered_lines_set & all_line_numbers)
             uncovered_lines = sorted(all_line_numbers - covered_lines_set)

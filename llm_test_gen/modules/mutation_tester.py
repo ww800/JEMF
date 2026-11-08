@@ -262,7 +262,10 @@ class MutationTester:
             # 统一为与 TestRunner 一致的 subprocess 风格（SUP-2 修复）
             cmd = [
                 sys.executable, "-m", "pytest",
-                "-q", "--tb=no", "--no-header", "-p", "no:warnings",
+                # -x：出现首个失败即停止。变异测试只需判定"是否被杀死"，
+                # 不必跑完剩余用例；可显著缩短 61 条人工用例等大用例集的耗时。
+                "-q", "-x", "--tb=no", "--no-header", "-p", "no:warnings",
+                "-p", "no:cacheprovider",
                 test_file,
             ]
             try:
@@ -557,27 +560,40 @@ class MutationTester:
         # 导入而触发 ImportError（B3 的 Pynguin 用例会直接调用内置函数）
         named_funcs = sorted(called_funcs & mutant_names)
 
-        # 找出测试中 import 了被测符号的真实模块（需要重定向）
-        real_modules: set[str] = set()
+        # 找出测试中引用被测符号的真实模块 import，并在测试代码之后只把
+        # "被测符号"重新绑定到变异模块；不能整体替换 sys.modules，否则测试里
+        # 同时 import 的同模块常量（如 dateutil.easter.EASTER_JULIAN）会 ImportError。
+        target_roots: set[str] = set()
+        try:
+            target_tree = ast.parse(Path(target_file).read_text(encoding="utf-8"))
+            for node in target_tree.body:
+                if isinstance(node, ast.Import):
+                    target_roots.update(alias.name.split(".")[0] for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    target_roots.add(node.module.split(".")[0])
+        except (SyntaxError, OSError):
+            target_roots = set()
+
+        rebind: list[str] = []
         for node in ast.walk(tree):
-            if not isinstance(node, ast.ImportFrom) or not node.module or node.level:
-                continue
-            if any(alias.name in mutant_names for alias in node.names):
-                real_modules.add(node.module)
+            if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                for alias in node.names:
+                    if alias.name in mutant_names:
+                        binding = alias.asname or alias.name
+                        rebind.append(
+                            f"globals()[{binding!r}] = getattr(_jemf_mutant, {alias.name!r})"
+                        )
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".")[0]
+                    if (
+                        alias.asname
+                        and root in target_roots
+                        and root not in sys.stdlib_module_names
+                    ):
+                        rebind.append(f"globals()[{alias.asname!r}] = _jemf_mutant")
 
-        prefix: list[str] = [
-            "import sys as _jemf_sys",
-            f"import {target_name} as _jemf_mutant",
-        ]
-        for module in sorted(real_modules):
-            prefix.append(f"_jemf_sys.modules[{module!r}] = _jemf_mutant")
-            if "." in module:
-                parent, _, child = module.rpartition(".")
-                prefix.append(f"__import__({parent!r})")
-                prefix.append(
-                    f"setattr(_jemf_sys.modules[{parent!r}], {child!r}, _jemf_mutant)"
-                )
-
+        prefix: list[str] = [f"import {target_name} as _jemf_mutant"]
         if named_funcs:
             # 同时 import *：被测模块的模块级常量常被用例直接引用
             imports = (
@@ -587,7 +603,14 @@ class MutationTester:
         else:
             imports = f"from {target_name} import *\n"
 
-        return "\n".join(prefix) + "\n" + imports + test_code
+        suffix = "\n".join(rebind)
+        return (
+            "\n".join(prefix)
+            + "\n"
+            + imports
+            + test_code
+            + ("\n\n\n" + suffix if suffix else "")
+        )
 
     # --------------------------------------------------------
     # 与步骤20联动的便捷方法

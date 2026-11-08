@@ -21,6 +21,7 @@
 - return_code: pytest 退出码
 """
 
+import ast
 import re
 import subprocess
 import sys
@@ -95,6 +96,56 @@ class TestRunResult:
             "raw_output": self.raw_output,
             "return_code": self.return_code,
         }
+
+
+# ============================================================
+# 1.1 被测符号绑定工具
+# ============================================================
+def _module_level_names(code: str) -> list[str]:
+    """返回代码顶层定义的函数／类／变量名（用于保护被测副本不被测试 import 覆盖）"""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return []
+    names: list[str] = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.append(node.name)
+        elif isinstance(node, ast.Assign):
+            names.extend(t.id for t in node.targets if isinstance(t, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.append(node.target.id)
+    return names
+
+
+def _import_roots(code: str) -> set[str]:
+    """返回代码顶层 import 的模块根名（如 more_itertools）"""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return set()
+    roots: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            roots.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            roots.add(node.module.split(".")[0])
+    return roots
+
+
+def _plain_import_aliases(code: str) -> dict[str, str]:
+    """收集 `import X as alias` 的 alias → 模块名映射"""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return {}
+    aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    aliases[alias.asname] = alias.name
+    return aliases
 
 
 # ============================================================
@@ -195,7 +246,7 @@ class TestRunner:
 
         # 拼接被测代码与测试代码（被测代码在前，测试代码在后）
         if target_code:
-            content = target_code.rstrip() + "\n\n\n" + test_code
+            content = self._compose_with_binding_guard(target_code, test_code)
         else:
             content = test_code
         temp_path.write_text(content, encoding="utf-8")
@@ -208,6 +259,50 @@ class TestRunner:
             # 清理临时文件
             if self._cleanup and temp_path.exists():
                 temp_path.unlink()
+
+    # --------------------------------------------------------
+    # 辅助：拼接被测代码 + 绑定保护
+    # --------------------------------------------------------
+    @staticmethod
+    def _compose_with_binding_guard(target_code: str, test_code: str) -> str:
+        """
+        拼接被测代码与测试代码，并防止测试里的真实模块 import 覆盖被测副本。
+
+        LLM 生成用例常写 `from more_itertools import unique`；若直接拼接，
+        该 import 会把被测副本 unique 覆盖成项目原实现，导致覆盖率与变异得分
+        全部测到"原模块"而不是被测副本。这里在测试代码之后恢复被测符号绑定，
+        使用例真正执行被测代码。
+        """
+        target_body = target_code.rstrip()
+        names = _module_level_names(target_body)
+        parts: list[str] = [target_body]
+        restore: list[str] = []
+
+        if names:
+            entries = ", ".join(f"{name!r}: {name}" for name in names)
+            parts.append(f"_JEMF_LOCAL_DEFS = {{{entries}}}")
+            restore.append("globals().update(_JEMF_LOCAL_DEFS)")
+
+        # 手工/上游测试常用 `import 包名 as 别名`（如 import more_itertools as mi）
+        roots = _import_roots(target_body)
+        aliases = {
+            alias: module
+            for alias, module in _plain_import_aliases(test_code).items()
+            if module.split(".")[0] in roots
+            and module.split(".")[0] not in sys.stdlib_module_names
+            and alias != "pytest"
+        }
+        if aliases:
+            restore.append("import sys as _jemf_bind_sys")
+            for alias in aliases:
+                restore.append(
+                    f"globals()[{alias!r}] = _jemf_bind_sys.modules[__name__]"
+                )
+
+        parts.append(test_code)
+        if restore:
+            parts.append("\n".join(restore))
+        return "\n\n\n".join(parts)
 
     # --------------------------------------------------------
     # 核心方法3：解析 pytest 输出文本

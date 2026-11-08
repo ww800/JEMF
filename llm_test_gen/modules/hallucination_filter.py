@@ -607,9 +607,9 @@ class HallucinationFilter:
         for node in tree.body:
             if isinstance(node, ast.Assign):
                 for target in node.targets:
-                    bindings.update(self._binding_names(target))
+                    bindings.update(HallucinationFilter._binding_names(target))
             elif isinstance(node, ast.AnnAssign):
-                bindings.update(self._binding_names(node.target))
+                bindings.update(HallucinationFilter._binding_names(node.target))
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 bindings.add(node.name)
         return bindings

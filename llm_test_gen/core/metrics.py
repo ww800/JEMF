@@ -25,7 +25,7 @@ from typing import Any, Collection, Optional
 from config.config import get_settings
 from core.test_runner import TestRunner
 from models.result import CoverageAnalysisResult, MutationInfo, MutationTestSummary
-from modules.executor import CoverageAnalyzer
+from modules.executor import CoverageAnalyzer, executable_line_numbers
 from modules.mutation_tester import MutationTester
 from modules.mutator import Mutator
 from utils.logger import get_logger
@@ -66,21 +66,7 @@ def valid_line_numbers(
     line_range 不为空时只返回该区间内的行号（含端点），
     用于 Pynguin 这类「整模块输入、单方法评估」的基线口径对齐。
     """
-    all_lines: set[int] = set()
-    for index, line in enumerate(target_code.strip().split("\n"), 1):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        # 模块级 import 为方法可执行而补入，不属于被测逻辑行，避免稀释 SC 分母
-        if stripped.startswith(("import ", "from ")):
-            continue
-        if stripped in ('"""', "'''"):
-            continue
-        all_lines.add(index)
-    if line_range is not None:
-        lo, hi = line_range
-        all_lines = {n for n in all_lines if lo <= n <= hi}
-    return all_lines
+    return executable_line_numbers(target_code, line_range)
 
 
 # ============================================================

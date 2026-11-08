@@ -22,5 +22,29 @@
     "source_test_file": "E:\\files\\llm-test-generator\\test-generator\\llm_test_gen\\data\\projects\\click-8.1.8\\tests\\test_info_dict.py",
     "source_test_line": 211,
     "output_path": "E:\\files\\llm-test-generator\\test-generator\\llm_test_gen\\data\\manual_tests\\click\\to_info_dict.py"
+  },
+  {
+    "sample_id": "more-itertools::more_itertools/recipes.py::grouper",
+    "project": "more-itertools",
+    "method_name": "grouper",
+    "class_name": "",
+    "target_file": "more_itertools/recipes.py",
+    "status": "success",
+    "reason": "",
+    "source_test_file": "E:\\files\\llm-test-generator\\test-generator\\llm_test_gen\\data\\projects\\more-itertools-10.5.0\\tests\\test_recipes.py",
+    "source_test_line": 292,
+    "output_path": "E:\\files\\llm-test-generator\\test-generator\\llm_test_gen\\data\\manual_tests\\more-itertools\\grouper.py"
+  },
+  {
+    "sample_id": "python-dateutil::src/dateutil/easter.py::easter",
+    "project": "python-dateutil",
+    "method_name": "easter",
+    "class_name": "",
+    "target_file": "src/dateutil/easter.py",
+    "status": "success",
+    "reason": "",
+    "source_test_file": "E:\\files\\llm-test-generator\\test-generator\\llm_test_gen\\data\\projects\\python-dateutil-2.9.0.post0\\tests\\test_easter.py",
+    "source_test_line": 77,
+    "output_path": "E:\\files\\llm-test-generator\\test-generator\\llm_test_gen\\data\\manual_tests\\python-dateutil\\easter.py"
   }
 ]

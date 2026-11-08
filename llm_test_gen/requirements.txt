@@ -6,15 +6,13 @@ pytest-cov>=4.0.0
 # AST 变异测试与代码处理
 astunparse>=1.6.3
 
+# Pynguin 基线（B3）依赖；0.48.x 要求 Python 3.10
+pynguin==0.48.0
+
 # 本地大模型调用
 ollama>=0.1.0
-# OpenAI 兼容 SDK（Ollama / DeepSeek 等均通过此 SDK 接入）
+# OpenAI 兼容 SDK（Ollama / DeepSeek / 火山方舟 Ark 等均通过此 SDK 接入）
 openai>=1.0.0
-
-# 后端 API 与前端演示
-fastapi>=0.100.0
-uvicorn>=0.20.0
-streamlit>=1.30.0
 
 # 配置管理与数据验证
 pydantic>=2.0.0
@@ -22,4 +20,3 @@ python-dotenv>=1.0.0
 
 # 算法与数据处理
 scipy>=1.10.0
-pandas>=2.0.0

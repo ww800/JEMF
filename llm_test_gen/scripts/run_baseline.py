@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import builtins
 import sys
 from pathlib import Path
 
@@ -174,6 +175,14 @@ def extract_method_source(
         if top_package:
             header_lines.append(f"import {top_package}")
         header_lines.extend(header_imports)
+        # 补齐同模块依赖：单方法拼接时 unique_justseen/_zip_equal 等符号
+        # 否则会在方法体执行时 NameError，全部用例变成不可执行
+        dependencies = _referenced_module_dependencies(tree, found, found.name)
+        module_qualname = _module_qualname(target_file, project_root)
+        if dependencies and module_qualname:
+            header_lines.append(
+                f"from {module_qualname} import {', '.join(dependencies)}"
+            )
         code_context = "\n".join(header_lines) + "\n\n" + method_source
     return code_context, sample
 
@@ -190,6 +199,85 @@ def _detect_top_package(target_file: Path, project_root: Path) -> str:
     if not name.isidentifier():
         return ""
     return name
+
+
+def _module_qualname(target_file: Path, project_root: Path) -> str:
+    """把被测文件路径换算成可 import 的模块名（如 more_itertools.recipes）"""
+    try:
+        rel = target_file.resolve().relative_to(project_root.resolve())
+    except ValueError:
+        return ""
+    parts = list(rel.parts)
+    if not parts:
+        return ""
+    if parts[-1] == "__init__.py":
+        parts = parts[:-1]
+    else:
+        parts[-1] = Path(parts[-1]).stem
+    if not parts or not all(part.isidentifier() for part in parts):
+        return ""
+    return ".".join(parts)
+
+
+def _referenced_module_dependencies(
+    tree: ast.Module, function_node: ast.AST, function_name: str
+) -> list[str]:
+    """
+    找出被测方法引用、但方法体内未定义的同模块顶层符号。
+
+    生成测试若只拼接单个方法，`unique()` 依赖的 `unique_justseen()`、
+    `grouper()` 依赖的 `_zip_equal()` 会直接 NameError，导致用例全部不可执行。
+    这里只返回需要从原模块导入的依赖名，不复制依赖源码：
+    - 依赖仍由项目原模块提供，语义与被测版本一致；
+    - 变异体只作用于被测方法本身，不会把依赖函数的变异也算进 MS 分母。
+    """
+    imported_names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported_names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                imported_names.add(alias.asname or alias.name)
+
+    module_names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            module_names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    module_names.add(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            module_names.add(node.target.id)
+
+    local_names: set[str] = set()
+    loaded_names: set[str] = set()
+    for node in ast.walk(function_node):
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load):
+                loaded_names.add(node.id)
+            else:
+                local_names.add(node.id)
+        elif isinstance(node, ast.arg):
+            local_names.add(node.arg)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node is not function_node:
+                local_names.add(node.name)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            local_names.add(node.name)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            local_names.update(node.names)
+
+    builtin_names = set(dir(builtins))
+    missing = (
+        loaded_names
+        - local_names
+        - imported_names
+        - builtin_names
+        - {function_name}
+    ) & module_names
+    return sorted(missing)
 
 
 def extract_module_source(
