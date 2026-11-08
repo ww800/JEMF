@@ -165,6 +165,53 @@ python -m main
 
 > 不要从父目录执行 `python llm_test_gen/main.py`，会导致 `from config.config import ...` 导入失败。
 
+### 数据与凭据准备（clone 后的第一步）
+
+仓库**不包含**以下资产，克隆后需按下表补齐，否则实验会以 `skipped` 或 `failed` 落盘：
+
+| 资产 | 是否入库 | 作用 | 补齐方式 |
+|---|---|---|---|
+| `.env` | ❌ | 模型端点与密钥（`LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL_NAME` / `LLM_TIMEOUT`） | 新建并填写；仓库不含任何密钥 |
+| `data/projects/` | ❌ | 6 个开源项目固定版本源码（B3/B4 与全部 LLM 组共用） | `python -m scripts.build_dataset --mode full`，或整体拷贝；见 [data/projects/README.md](data/projects/README.md) |
+| `data/manual_tests/` | ❌ | B4 人工测试上界产物（仅 `manual_tests_manifest.json` 入库） | `python -m scripts.extract_manual_tests`，或整体拷贝；见 [data/manual_tests/README.md](data/manual_tests/README.md) |
+| `outputs/dataset/` | ❌ | 评测集（`eval_set_120.csv` / `inventory.csv` / `projects.json`） | 由 `build_dataset` 生成 |
+| `outputs/runs/`、`outputs/reports/`、`outputs/cache/` | ❌ | 运行记录、汇总报告、LLM 响应缓存 | 运行后生成；跨机器迁移时按需拷贝 |
+
+配置示例（火山方舟 Ark 与 DeepSeek 均走 OpenAI 兼容协议，只改 `.env` 不改代码）：
+
+```bash
+LLM_BASE_URL=https://ark.cn-beijing.volces.com/api/v3
+LLM_API_KEY=你的key
+LLM_MODEL_NAME=你的推理接入点ID
+LLM_TIMEOUT=300
+```
+
+#### 迁移到 Linux 服务器
+
+`.venv` 不能跨平台复用，目标机器需重建环境（`pynguin==0.48.0` 要求 Python 3.10）：
+
+```bash
+python3.10 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt
+```
+
+迁移时建议「代码走 Git、数据走打包」，避免逐文件传输：
+
+```bash
+# 本地打包被忽略的资产
+tar -czf data.tar.gz -C llm_test_gen data
+scp data.tar.gz .env user@server:~/llm-test-generator/test-generator/
+
+# 服务器解压
+tar -xzf data.tar.gz -C ~/llm-test-generator/test-generator/llm_test_gen/
+chmod 600 .env
+```
+
+长任务请放在 `tmux` 会话中执行，避免 SSH 断连中断实验；运行前先验证目标机器可访问
+`LLM_BASE_URL`（内网/代理环境常见的失败点）。
+
+> 论文可复现性小节需如实写明：项目来源为 PyPI sdist（固定版本 + sha256）、模型确切版本与调用日期、种子集合、以及上述资产的重建脚本——这几项是审稿人判断可复现性的直接依据。
+
 ### 离线验收
 
 ```bash

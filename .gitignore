@@ -21,15 +21,19 @@ llm_test_gen/outputs/*
 !llm_test_gen/outputs/**/__init__.py
 
 # 忽略阶段四下载的第三方项目源码与 sdist 缓存（体积大，可按评测集清单重建）
-llm_test_gen/data/projects/
+# 用 * 而非整目录忽略，否则目录内的 README 放行规则不生效
+llm_test_gen/data/projects/*
+# 重建说明体积小，保留入库
+!llm_test_gen/data/projects/README.md
 
 # 忽略 Pynguin 运行产生的报告目录（B3 实验副产物，可重新生成）
 pynguin-report/
 
 # 忽略从上游测试套件抽取的 B4 人工测试产物（第三方代码，可由 extract_manual_tests.py 重建）
 llm_test_gen/data/manual_tests/*
-# 抽取清单体积小，保留入库，便于说明 B4 有效样本数
+# 抽取清单与重建说明体积小，保留入库，便于说明 B4 有效样本数
 !llm_test_gen/data/manual_tests/manual_tests_manifest.json
+!llm_test_gen/data/manual_tests/README.md
 
 # 忽略环境变量与密钥
 .env
