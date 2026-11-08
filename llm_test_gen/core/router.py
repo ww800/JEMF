@@ -95,6 +95,7 @@ class Router:
         """
         failures = list(test_result.get("failures") or [])
         passed = bool(test_result.get("passed", False))
+        errors_count = int(test_result.get("errors_count", 0) or 0)
 
         error_codes: list[str] = []
         for failure in failures:
@@ -119,6 +120,27 @@ class Router:
             alive_mutants=alive_count,
             alive_on_covered_lines=alive_on_covered,
         )
+
+        # ---- R1：pytest 收集阶段错误（无失败明细）按硬错误处理 ----
+        # 测试代码语法错误 / 导入错误会让 pytest 在收集阶段直接报 error，
+        # 此时 failures 为空、errors_count>0；按步骤 34「R1 硬错误优先」
+        # 进入执行反馈通道，由模型修复测试代码本身。
+        if errors_count > 0 and not failures:
+            return RoutingDecision(
+                route=_ROUTE_EXECUTION,
+                rule="R1",
+                resolution="single_signal",
+                rationale=(
+                    f"pytest 收集阶段出现 {errors_count} 个错误且无失败明细，"
+                    "判定为测试代码硬错误（语法/导入等），按 R1 优先执行反馈"
+                ),
+                error_codes=["collection_error"],
+                hard_error_codes=["collection_error"],
+                assertion_only=False,
+                tests_passed=False,
+                alive_mutants=alive_count,
+                alive_on_covered_lines=alive_on_covered,
+            )
 
         # ---- R1 / R3：存在硬错误 ----
         if hard_codes:

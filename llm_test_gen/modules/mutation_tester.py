@@ -525,36 +525,69 @@ class MutationTester:
     # --------------------------------------------------------
     @staticmethod
     def _prepare_test_code(test_code: str, target_file: str) -> str:
-        """确保测试代码能正确 import 被测模块"""
+        """
+        确保测试代码执行的是"变异后的被测模块"而不是原模块。
+
+        生成测试常写成 `from <真实模块> import <被测函数>`；若只在本文件顶部
+        `from target_xxx import ...`，测试里后续的真实模块 import 会把名字重新
+        绑定回原实现，导致变异体永远存活（MS 恒为 0）。
+        因此这里把测试里对真实模块的 import 重定向到变异模块：
+        先把变异模块注册进 sys.modules，再同步父包的属性。
+        """
         target_name = Path(target_file).stem
         lines = test_code.strip().split("\n")
 
         if any("import" in ln and target_name in ln for ln in lines):
             return test_code
 
+        mutant_names = _module_level_names(target_file)
         try:
             tree = ast.parse(test_code)
-            called_funcs: set[str] = set()
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                    called_funcs.add(node.func.id)
-            # 只导入被测模块真正定义的名字，避免把 set()/list() 等内置函数当模块符号
-            # 导入而触发 ImportError（B3 的 Pynguin 用例会直接调用内置函数）
-            named_funcs = sorted(called_funcs & _module_level_names(target_file))
-            if named_funcs:
-                # 同时 import *：被测模块的模块级常量常被用例直接引用
-                return (
-                    f"from {target_name} import {', '.join(named_funcs)}\n"
-                    f"from {target_name} import *  # noqa: F401,F403\n"
-                    + test_code
-                )
         except SyntaxError:
-            pass
+            return (
+                f"import sys\nsys.path.insert(0, '.')\n"
+                f"from {target_name} import *\n{test_code}"
+            )
 
-        return (
-            f"import sys\nsys.path.insert(0, '.')\n"
-            f"from {target_name} import *\n{test_code}"
-        )
+        called_funcs: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                called_funcs.add(node.func.id)
+        # 只导入被测模块真正定义的名字，避免把 set()/list() 等内置函数当模块符号
+        # 导入而触发 ImportError（B3 的 Pynguin 用例会直接调用内置函数）
+        named_funcs = sorted(called_funcs & mutant_names)
+
+        # 找出测试中 import 了被测符号的真实模块（需要重定向）
+        real_modules: set[str] = set()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom) or not node.module or node.level:
+                continue
+            if any(alias.name in mutant_names for alias in node.names):
+                real_modules.add(node.module)
+
+        prefix: list[str] = [
+            "import sys as _jemf_sys",
+            f"import {target_name} as _jemf_mutant",
+        ]
+        for module in sorted(real_modules):
+            prefix.append(f"_jemf_sys.modules[{module!r}] = _jemf_mutant")
+            if "." in module:
+                parent, _, child = module.rpartition(".")
+                prefix.append(f"__import__({parent!r})")
+                prefix.append(
+                    f"setattr(_jemf_sys.modules[{parent!r}], {child!r}, _jemf_mutant)"
+                )
+
+        if named_funcs:
+            # 同时 import *：被测模块的模块级常量常被用例直接引用
+            imports = (
+                f"from {target_name} import {', '.join(named_funcs)}\n"
+                f"from {target_name} import *  # noqa: F401,F403\n"
+            )
+        else:
+            imports = f"from {target_name} import *\n"
+
+        return "\n".join(prefix) + "\n" + imports + test_code
 
     # --------------------------------------------------------
     # 与步骤20联动的便捷方法

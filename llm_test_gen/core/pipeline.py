@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import re
+import textwrap
 import time
 from datetime import datetime
 from pathlib import Path
@@ -217,6 +218,7 @@ class Pipeline:
         self._has_tests = False
         self._budget_exhausted = False
         self._last_filter_result: Optional[FilterResult] = None
+        self._filter_emptied = False
         self._started_at = datetime.now().isoformat(timespec="seconds")
         self._last_fail_reason: Optional[str] = None
 
@@ -294,6 +296,12 @@ class Pipeline:
                 approx_sota=self.profile.approx_sota,
             )
 
+        # ---- 移除测试代码里对被测符号的重复定义（仅 LLM 生成场景） ----
+        # 若测试文件中重新实现被测方法，会遮蔽真实被测实现：
+        # 覆盖率与变异杀伤率都会落在副本上（变异体永远杀不死），指标失真。
+        if self.profile.source == "llm":
+            code = self._strip_target_redefinition(code)
+
         # ---- 步骤 33-2：静态过滤（仅 B8 等开启 filter 的配置） ----
         self._stage(STAGE_FILTER)
         code, filter_result = self._apply_filter(code, stage="initial")
@@ -331,7 +339,14 @@ class Pipeline:
         final_code = self._best_code or code
         if self.intervention_filter is not None and final_code.strip():
             filtered_code, _ = self._apply_filter(final_code, stage="final")
-            if filtered_code.strip() and filtered_code != final_code:
+            if not filtered_code.strip():
+                # 终态过滤硬剔除全部用例：无有效测试可报告（步骤 29 / 33-7）
+                self._best_code = ""
+                self._best_outcome = None
+                self._best_metrics = self._zero_metrics()
+                self._best_score = -1.0
+                self._has_tests = False
+            elif filtered_code != final_code:
                 final_outcome = self._evaluate(filtered_code)
                 metrics = self._metric_with_hr(
                     final_outcome, self._measure_hallucination(filtered_code)
@@ -412,6 +427,64 @@ class Pipeline:
             logger.warning("初始生成失败 %s: %s", self.sample.sample_id, exc)
             return "", "failed", f"llm_error: {type(exc).__name__}: {exc}"
 
+    @staticmethod
+    def _target_defined_names(target_code: str) -> set[str]:
+        """被测源码中定义的顶层符号名（函数/类）；解析失败时返回空集"""
+        try:
+            tree = ast.parse(textwrap.dedent(target_code or "").strip())
+        except SyntaxError:
+            return set()
+        names = {
+            node.name
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        }
+        if not names:
+            names = {
+                node.name
+                for node in ast.walk(tree)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+        return names
+
+    def _strip_target_redefinition(self, test_code: str) -> str:
+        """
+        移除测试代码中对被测符号的重复定义（LLM 常在测试文件里复制被测实现）。
+
+        保留这些定义会让测试调用本地副本而非真实被测代码，导致覆盖率与 MS 失真。
+        只删除与目标符号同名的顶层定义，不动测试函数与 import。
+        """
+        names = self._target_defined_names(self.target_code)
+        if not names or not (test_code or "").strip():
+            return test_code
+        try:
+            tree = ast.parse(test_code)
+        except SyntaxError:
+            return test_code
+
+        lines = test_code.splitlines(keepends=True)
+        excluded: set[int] = set()
+        removed: set[str] = set()
+        for node in tree.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if node.name not in names:
+                continue
+            start = min(
+                [node.lineno] + [d.lineno for d in getattr(node, "decorator_list", [])]
+            )
+            end = getattr(node, "end_lineno", None) or start
+            excluded.update(range(start - 1, end))
+            removed.add(node.name)
+
+        if not excluded:
+            return test_code
+        logger.warning(
+            "测试代码重复定义被测符号 %s，已移除该定义以保证调用真实实现",
+            sorted(removed),
+        )
+        return "".join(line for idx, line in enumerate(lines) if idx not in excluded)
+
     def _build_initial_prompt(self) -> str:
         """按 profile.prompt_mode 构建初始 Prompt（B1/B2 唯一差异点）"""
         base = self.prompt_builder.build_base_prompt(self.target_code)
@@ -452,7 +525,7 @@ class Pipeline:
             else:
                 no_improve += 1
 
-            self._has_tests = self._has_tests or int(metrics.get("total", 0)) > 0
+            self._has_tests = self._has_tests or self._executed_tests(metrics) > 0
 
             # ---- 路由 / 通道决策 ----
             decision = self._make_decision(outcome)
@@ -544,6 +617,19 @@ class Pipeline:
                 break
 
             # 新代码经静态过滤（B8 每个精化轮都过一遍）
+            # 变异反馈模板只要求输出"新增测试函数"，需与现有用例合并，
+            # 否则会丢失已有 import 与测试（步骤 33-6 / 35）
+            if self.profile.source == "llm":
+                new_code = self._strip_target_redefinition(new_code)
+            if channel == "mutation":
+                new_code = f"{code.rstrip()}\n\n{new_code.strip()}\n"
+                logger.info(
+                    "变异反馈合并新增用例 %s/%s: %d -> %d 字符",
+                    self.sample.sample_id,
+                    self.config_name,
+                    len(code),
+                    len(new_code),
+                )
             new_code, _ = self._apply_filter(new_code, stage=f"refine_r{round_index}")
 
             # 本轮动作成功，记录本轮（含本轮实际消耗的 token）
@@ -561,7 +647,7 @@ class Pipeline:
             final_metrics = self._metric_with_hr(
                 final_outcome, self._measure_hallucination(code)
             )
-            self._has_tests = self._has_tests or int(final_metrics.get("total", 0)) > 0
+            self._has_tests = self._has_tests or self._executed_tests(final_metrics) > 0
             if self._best_metrics is None or self._score(final_metrics) > self._best_score + 1e-9:
                 self._consider_best(code, final_outcome, final_metrics)
             else:
@@ -646,10 +732,15 @@ class Pipeline:
                     item.feedback_text for item in results if item.feedback_text
                 )
             logger.info("未解析到失败用例，使用执行反馈兜底 Prompt")
-            return (
+            prompt = (
                 f"{self.profile.execution_fallback_prompt}\n\n"
                 f"{self.prompt_builder.build_code_section(self.target_code)}"
             )
+            # 收集阶段错误（语法/导入）没有 failure 明细，附上 pytest 原文供模型定位
+            excerpt = self._collection_error_excerpt(outcome.result)
+            if excerpt:
+                prompt = f"{prompt}\n\n[pytest 收集阶段错误原文]\n{excerpt}"
+            return prompt
 
         if action == "mutation":
             if outcome.mutation_summary is None:
@@ -682,6 +773,23 @@ class Pipeline:
 
         return ""
 
+    @staticmethod
+    def _collection_error_excerpt(result: dict[str, Any], max_lines: int = 12) -> str:
+        """从 pytest 原始输出中截取收集阶段错误片段（供执行反馈 Prompt）"""
+        raw = "\n".join(
+            str(result.get(key, "") or "") for key in ("raw_stderr", "raw_output")
+        )
+        keywords = (
+            "error", "syntax", "invalid", "indent", "import",
+            "modulenotfound", "no module named", "traceback",
+        )
+        picked = [
+            line.rstrip()
+            for line in raw.splitlines()
+            if line.strip() and any(k in line.lower() for k in keywords)
+        ]
+        return "\n".join(picked[-max_lines:])
+
     def _call_llm(self, prompt: str, round_index: int, channel: str) -> tuple[Any, str]:
         """调用 LLM 并保存原始响应"""
         response = self.llm.generate_text(prompt)
@@ -696,7 +804,7 @@ class Pipeline:
     # 2.7 静态过滤 / HR 测量
     # ========================================================
     def _apply_filter(self, code: str, stage: str) -> tuple[str, Optional[FilterResult]]:
-        """应用幻觉过滤；保留全部被移除时的原代码，避免流程被清空"""
+        """应用幻觉过滤；H1/H4 硬剔除生效时不回退原始代码（步骤 29）"""
         if self.intervention_filter is None or self.target_context is None:
             return code, None
         try:
@@ -712,11 +820,13 @@ class Pipeline:
         if result.kept_tests and result.kept_code.strip():
             kept = result.kept_code
         else:
-            kept = code
-            if result.removed:
-                logger.warning(
-                    "%s 过滤移除全部用例，保留原代码以避免流程中断", stage
-                )
+            # 全部用例被硬剔除：保留空测试集，交由执行环节记为"无测试"失败，
+            # 不得回退执行已被过滤器判定为幻觉的代码（步骤 29 H1/H4 硬剔除）
+            kept = ""
+            self._filter_emptied = True
+            logger.warning(
+                "%s 过滤后无保留用例（H1/H4 硬剔除生效），按无测试处理", stage
+            )
         self._stage(f"{STAGE_FILTER}:{stage}", extra={
             "kept": len(result.kept_tests),
             "removed": len(result.removed),
@@ -855,6 +965,15 @@ class Pipeline:
     # ========================================================
     # 2.9 评分 / 终止 / 记录
     # ========================================================
+    @staticmethod
+    def _executed_tests(metrics: dict[str, Any]) -> int:
+        """实际执行用例数（passed + failed + xfailed）；收集阶段错误不计入"""
+        return (
+            int(metrics.get("passed_count", 0) or 0)
+            + int(metrics.get("failed_count", 0) or 0)
+            + int(metrics.get("xfailed_count", 0) or 0)
+        )
+
     def _score(self, metrics: dict[str, Any]) -> float:
         weights = self.profile.score_weights or {}
         return float(
@@ -904,7 +1023,7 @@ class Pipeline:
         self._best_outcome = outcome
         self._best_metrics = dict(metrics)
         self._best_score = self._score(metrics)
-        self._has_tests = self._has_tests or int(metrics.get("total", 0)) > 0
+        self._has_tests = self._has_tests or self._executed_tests(metrics) > 0
 
     def _record_round(
         self,
@@ -1025,6 +1144,7 @@ class Pipeline:
             "passed_count": 0,
             "failed_count": 0,
             "errors_count": 0,
+            "xfailed_count": 0,
             "passed": False,
             "valid_oracle": False,
             "killed_count": 0,
@@ -1044,7 +1164,12 @@ class Pipeline:
     def _build_completed_result(self) -> PipelineResult:
         if not self._has_tests or self._best_metrics is None:
             status = "failed"
-            reason = self._last_fail_reason or "no_test_executed"
+            if self._last_fail_reason:
+                reason = self._last_fail_reason
+            elif self._filter_emptied:
+                reason = "hallucination_filter_removed_all_tests"
+            else:
+                reason = "no_test_executed"
         else:
             status = "completed"
             reason = None

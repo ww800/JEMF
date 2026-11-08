@@ -53,6 +53,25 @@ def _detect_project_root(target_file: Path) -> Path:
     return current
 
 
+def _detect_project_name(target_file: Path) -> str:
+    """
+    识别项目名（用于 B4 人工测试目录 data/manual_tests/<project>/）。
+
+    优先取 `data/projects/<项目>-<版本>/` 中的项目名并去掉版本后缀；
+    不在 projects 目录下时退回被测文件的上一级目录名。
+    """
+    parts = target_file.resolve().parts
+    if "projects" in parts:
+        idx = len(parts) - 1 - parts[::-1].index("projects")
+        if idx + 1 < len(parts):
+            raw = parts[idx + 1]
+            head, sep, tail = raw.rpartition("-")
+            if sep and tail[:1].isdigit():
+                return head
+            return raw
+    return target_file.parent.name
+
+
 def extract_method_source(
     target_file: Path, method: str
 ) -> tuple[str, SampleRecord]:
@@ -117,7 +136,7 @@ def extract_method_source(
     sample_id = safe_filename(f"{target_file.stem}::{class_name}.{found.name}" if class_name else f"{target_file.stem}::{found.name}")
     sample = SampleRecord(
         sample_id=sample_id,
-        project=target_file.parent.name,
+        project=_detect_project_name(target_file),
         commit="local",
         file=str(target_file.resolve()),
         class_name=class_name,

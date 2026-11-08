@@ -267,6 +267,7 @@ class MetricEvaluator:
             "passed_count": passed_count,
             "failed_count": failed_count,
             "errors_count": errors_count,
+            "xfailed_count": int(result.get("xfailed_count", 0) or 0),
             "passed": bool(result.get("passed", False)),
             "valid_oracle": valid_oracle,
             "killed_count": int(summary.killed_count) if summary else 0,

@@ -2,7 +2,7 @@
 
 基于大模型反馈闭环的 Python 单元测试自动生成与评估工具：自动生成测试 → 执行验证 → 双通道反馈精化（执行反馈 / 变异反馈）→ 幻觉过滤 → 覆盖—变异—规模联合筛选。
 
-项目按《实验步骤_最终版》的 **67 步**流程推进，当前已完成 **步骤 1～47**（阶段一、二、三、四）：8 组基线 B1～B8 可在统一入口下运行，评测集已基于 6 个真实开源项目构建（120 主选 + 18 备用），并已用本地 `qwen2.5-coder:3b` 跑通「单方法 × 8 组」全链路冒烟验证。
+项目按《实验步骤_最终版》的 **67 步**流程推进，当前已完成 **步骤 1～54**（阶段一～四全部完成，阶段五代码就绪）：8 组基线 B1～B8 可在统一入口下运行，评测集已基于 6 个真实开源项目构建（120 主选 + 18 备用），并已用本地 `qwen2.5-coder:3b` 跑通「单方法 × 8 组」全链路冒烟验证；受控缺陷集、多维批量开关、汇总/统计检验/成本分析脚本全部就绪——**步骤 49 全量运行待执行**，步骤 55 待真实数据。
 
 ## 完成度总览
 
@@ -12,7 +12,8 @@
 | 二　核心能力模块 | 9～32 | ✅ 完成（解析 9-11 / Prompt 12-14 / 执行反馈 15-19 / 变异反馈 20-24 / 幻觉过滤 25-29 / 联合筛选 30-32） |
 | 三　流程整合与 8 组基线 | 33～42 | ✅ 完成（主流程状态机 + R1～R4 路由 + B1～B8 + 统一编排入口） |
 | 四　评测集构建 | 43～47 | ✅ 完成（项目初选 → 可行性验证 → 方法提取 → 分层抽样 120 → 真值标注草案） |
-| 五　全量实验与统计 | 48～55 | 🚧 待实现 |
+| 五　全量实验与统计 | 48～54 | ✅ 代码完成（缺陷集 / 批量开关 / 汇总 / 检验 / 成本）；49 全量运行待执行 |
+| 五　论文结果填充 | 55 | 🚧 待真实数据 |
 | 六　消融与交叉验证 | 56～61 | 🚧 待实现 |
 | 七　成果输出与合规 | 62～67 | 🚧 待实现 |
 
@@ -48,6 +49,13 @@
 | 24 | **分层抽样 + 失败余量**（30/50/20，项目配额，120 或 500 可切换） | 46 | `modules/dataset_builder.py` |
 | 25 | **真值标注草案 + 20% 分层复核** | 47 | `modules/ground_truth.py` |
 | 26 | 评测集构建统一入口（`--mode smoke/full`、`--target-size`、`--offline`） | 43～47 | `scripts/build_dataset.py` |
+| 27 | **规则化受控缺陷注入**（4 场景，与变异算子不同源） | 48 | `modules/defect_injector.py` |
+| 28 | **DR / Precision / F1 计算**（缺陷版本检出 + 原始版本误报） | 48 | `modules/defect_evaluator.py` |
+| 29 | 受控缺陷集构建入口（分层轮询 + 人工确认表） | 48 | `scripts/build_defect_set.py` |
+| 30 | **多维批量开关**（`--limit/--sample-ids/--complexity/--projects`）+ 运行 manifest | 49 | `scripts/run_experiment.py` |
+| 31 | **双口径汇总 + 失败归因 + 分组统计** | 50～52 | `scripts/aggregate_results.py` |
+| 32 | **Wilcoxon + Cliff's δ + Holm-Bonferroni**（B4 不进检验） | 53 | `scripts/statistical_tests.py` |
+| 33 | **成本分析**（TC / 每 1pp MS 的 token / 节约率 ρ） | 54 | `scripts/cost_analysis.py` |
 
 ## 项目结构（五层架构）
 
@@ -60,7 +68,8 @@ llm_test_gen/
 │   ├── constants.py              # ✅ 常量、变异算子、幻觉规则、默认阈值
 │   ├── template_config.py        # ✅ 步骤14：约束/阈值/话术/开关集中配置
 │   ├── profiles.py               # ✅ 步骤33-42：B1～B8 唯一配置表 + 统一择优权重
-│   └── dataset.py                # ✅ 步骤43-47：候选项目表 + DATASET_* 开关
+│   ├── dataset.py                # ✅ 步骤43-47：候选项目表 + DATASET_* 开关
+│   └── experiment.py             # ✅ 步骤48-54：缺陷场景白名单 / 分组边界 / EXP_* 开关
 │
 ├── core/                         # 核心流程层
 │   ├── test_runner.py            # ✅ pytest 封装与结果解析（subprocess）
@@ -95,7 +104,9 @@ llm_test_gen/
 │   ├── project_registry.py       # ✅ 步骤43-44：sdist 下载 / 解压 / sha256 / 可行性验证
 │   ├── project_scanner.py        # ✅ 步骤45：公开方法提取与复杂度打标
 │   ├── dataset_builder.py        # ✅ 步骤46：分层抽样 + 项目配额 + 失败余量
-│   └── ground_truth.py           # ✅ 步骤47：标注草案与 20% 复核样本
+│   ├── ground_truth.py           # ✅ 步骤47：标注草案与 20% 复核样本
+│   ├── defect_injector.py        # ✅ 步骤48：规则化缺陷注入（4 场景，AST + diff）
+│   └── defect_evaluator.py       # ✅ 步骤48：DR / Precision / F1 计算
 │
 ├── utils/
 │   ├── logger.py                 # ✅ 步骤8：统一日志（控制台 + 文件）
@@ -105,8 +116,13 @@ llm_test_gen/
 │   ├── run_baseline.py           # ✅ B5 / B6 单独运行入口
 │   ├── run_experiment.py         # ✅ 步骤41：B1～B8 统一编排入口
 │   ├── build_dataset.py          # ✅ 步骤43-47：评测集构建统一入口
+│   ├── build_defect_set.py       # ✅ 步骤48：受控缺陷集构建
+│   ├── aggregate_results.py      # ✅ 步骤50-52：双口径汇总 / 失败归因 / 分组统计
+│   ├── statistical_tests.py      # ✅ 步骤53：Wilcoxon + Cliff's δ + Holm 校正
+│   ├── cost_analysis.py          # ✅ 步骤54：成本分析
 │   ├── verify_phase3.py          # ✅ 步骤42：阶段三离线验收（FakeLLM）
 │   ├── verify_phase4.py          # ✅ 步骤43-47：阶段四离线验收
+│   ├── verify_phase5.py          # ✅ 步骤48-54：阶段五离线验收（43 项）
 │   ├── verify_modules_1_2.py     # ✅ 解析模块验收
 │   ├── verify_modules_3_4.py     # ✅ 执行 / 变异模块验收
 │   ├── verify_modules_5_6.py     # ✅ 过滤 / 筛选模块验收
@@ -154,9 +170,10 @@ python -m scripts.verify_modules_5_6      # 幻觉过滤 / 联合筛选
 python -m scripts.verify_steps_1_24       # 配置 / 记录 / 缓存 / 错误码 / 日志
 python -m scripts.verify_phase3           # 主流程 / 路由 / B1～B8 全流程
 python -m scripts.verify_phase4           # 评测集构建 / 分层抽样 / 标注 / 单方法 Pipeline
+python -m scripts.verify_phase5           # 缺陷注入 / DR-F1 / 批量开关 / 汇总 / 检验 / 成本
 ```
 
-六个脚本均为离线运行（不调 LLM、不联网），全部通过时退出码为 0。
+七个脚本均为离线运行（不调 LLM、不联网），全部通过时退出码为 0。
 
 > 注意：`verify_modules_3_4.py` 直接以脚本方式运行会因包路径报 `ModuleNotFoundError`，属于既有的 `sys.path` 问题，统一用 `python -m` 方式运行。
 
@@ -292,6 +309,59 @@ python -m scripts.build_dataset --mode full --offline         # 离线，只用�
 | `DATASET_INVENTORY_MIN` | `200` | 候选池下限 |
 
 > 项目来源说明：GitHub 在当前网络不可达，改用 **PyPI sdist（清华镜像）+ 固定版本 + sha256** 作为可复现锚点，清单中标注 `source=pypi_sdist`；论文复现说明需如实写明。
+
+### 受控缺陷集（步骤 48）
+
+```bash
+cd llm_test_gen
+
+python -m scripts.build_defect_set --dry-run        # 预览可注入样本与场景匹配
+python -m scripts.build_defect_set --size 25        # 从 120 主选分层抽 25 个注入
+```
+
+- 4 类缺陷场景：空输入（守卫分支整支删除）/ 极值（比较边界数值偏移）/ 异常路径（raise 删除）/ 浮点精度（去 round、isclose 退化为 ==）
+- 与变异引擎**不同源**：变异算子是"运算符环替换 / 常量替换"，缺陷注入是"数值偏移 / 分支与 raise 删除 / 去包装"，避免 DR 与 MS 循环论证
+- 产物在 `outputs/defects/`：`<sample_id>_defect.py` 缺陷版本、`defects_manifest.json`（含 unified diff）、`review_checklist.csv`（人工确认表，`confirmed` 列待填）
+- DR/F1 口径：缺陷版本上测试失败 = 检出；原始版本上失败 = 误报；DR = 检出 / 注入总数，F1 由 DR 与 Precision 计算（`modules/defect_evaluator.py`）
+
+### 批量运行与多维开关（步骤 49）
+
+```bash
+# 全量：120 主选 × 8 组 × 3 种子
+python -m scripts.run_experiment --config B1,B2,B3,B4,B5,B6,B7,B8 --seeds 42,2024,2025
+
+# 多维筛选（可组合，--sample-ids 优先级最高）
+python -m scripts.run_experiment --config B8 --limit 20
+python -m scripts.run_experiment --config B8 --complexity complex --projects sqlparse,click
+python -m scripts.run_experiment --config B8 --sample-ids "sqlparse::sqlparse/__init__.py::format"
+python -m scripts.run_experiment --config B8 --include-backup   # 含 18 个备用样本
+```
+
+- `--samples` 缺省指向 `outputs/dataset/eval_set_120.csv`，自动按 file 列从 `data/projects/` 提取被测方法源码
+- 每次运行写 `outputs/experiments/<run_id>/manifest.json`（模型名 / 配置 / 种子 / 筛选条件）与 `failures.csv`（按 fail_reason 分类）；失败不中断整体，断点续跑跳过已完成任务
+
+### 统计与成本分析（步骤 50～54）
+
+```bash
+python -m scripts.aggregate_results                 # summary_all / summary_success / failure_attribution / group_by_loc / group_by_cc
+python -m scripts.statistical_tests                 # significance.csv（B8 vs 各 primary 配置）
+python -m scripts.cost_analysis                     # cost_analysis.csv（TC / 每 1pp MS 成本 / 节约率 ρ）
+```
+
+- 双口径汇总：全样本 + 仅 `status=completed` 成功样本
+- 统计检验：配对单位 = 同一 sample_id 的 3 种子均值；Wilcoxon 双侧 + Cliff's δ + Holm-Bonferroni 校正；B4 人工上界自动排除；方差为 0 或样本不足时如实记录 skipped
+- 分组边界：cc ≤5 / 5-10 / >10；loc ≤10 / ≤25 / >25（`EXP_LOC_*` 可覆盖）
+
+EXP_* 开关（`config/experiment.py`，`.env` 可覆盖）：
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `EXP_DEFECT_SET_SIZE` | `25` | 缺陷集抽样规模（20～30 区间） |
+| `EXP_DEFECT_SEED` | `42` | 缺陷抽样种子 |
+| `EXP_DEFECT_SCENARIOS` | 全部 4 类 | 缺陷场景白名单（逗号分隔） |
+| `EXP_LOC_SMALL_MAX` / `EXP_LOC_MEDIUM_MAX` | `10` / `25` | loc 分组边界 |
+| `EXP_DEFECTS_DIR` | `outputs/defects` | 缺陷集目录 |
+| `EXP_REPORTS_DIR` | `outputs/reports` | 报告目录 |
 
 ## 配置说明
 
@@ -625,9 +695,13 @@ evaluator = MetricEvaluator()      # 八组共用同一指标计算
 11. python-dateutil / pyparsing / packaging 的自带测试存在依赖缺失，记为 `deps_missing`；不影响方法提取与抽样，但要用自带测试做对照时需补依赖后重跑。
 12. 真值标注为**自动草案**（AST／分支／异常规则生成），仅完成 20% 分层复核抽样，尚未人工逐条确认，也未计算一致性系数。
 13. 离线单方法冒烟（more-itertools.one + FakeLLM）MS=0，属预期现象，只能证明链路打通，数值不可用于论文。
+14. 真实代码可注入覆盖率约 27/120：多数简单方法没有守卫分支 / raise / 带变量边界的比较；`build_defect_set` 采用分层轮询跳过不可注入样本并记入 manifest 的 `skipped`，论文附表用实际注入分布。
+15. 幻觉过滤节约率 ρ：当前运行记录未带过滤统计字段，`cost_analysis` 如实标记 `unavailable`；后续记录携带该字段时自动汇总。
+16. Holm 校正只对成功检验的子集进行（skipped 不计入 m），小样本演示数据中校正后 p 值偏大属正常数学行为。
 
 ## 后续阶段规划
 
-- 步骤 48～55：受控缺陷集、全量实验、双口径汇总、失败归因、分组统计、统计检验（里程碑 M4 / M5）
+- 步骤 49：执行全量批量运行（代码与开关就绪，模型选定后一键跑；里程碑 M4）
+- 步骤 55：论文结果章节填充（待真实数据；里程碑 M5）
 - 步骤 56～61：消融、参数敏感性、mutmut 交叉验证
 - 步骤 62～67：Demo、图表、开源仓库、论文整合与投稿自查（里程碑 M6）

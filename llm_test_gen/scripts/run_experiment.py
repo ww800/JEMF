@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Iterable, Optional
 
 from config.config import get_settings
+from config.experiment import load_experiment_config
 from config.profiles import get_profile, list_profiles
 from core.pipeline import Pipeline
 from core.recorder import Recorder
@@ -47,7 +49,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--target-file", help="单个被测文件路径")
     parser.add_argument("--method", help="被测方法名，支持 Class.method")
-    parser.add_argument("--samples", help="样本 CSV（列：file, method, project?, commit?）")
+    parser.add_argument(
+        "--samples",
+        default=None,
+        help="样本 CSV（列：file, method, project?, commit?）；"
+        "缺省时回退到阶段五默认评测集 outputs/dataset/eval_set_120.csv",
+    )
+    # ---- 步骤 49：全量批量运行编排开关（均为可选，不改变既有默认行为） ----
+    parser.add_argument(
+        "--limit", type=int, default=None, help="只取筛选后前 N 个样本"
+    )
+    parser.add_argument(
+        "--sample-ids", default=None,
+        help="逗号分隔的 sample_id 精确清单（最高优先级，命中即忽略其余筛选）",
+    )
+    parser.add_argument(
+        "--complexity", default=None,
+        help="按复杂度层过滤：simple,medium,complex（可逗号组合）",
+    )
+    parser.add_argument(
+        "--projects", default=None,
+        help="按项目过滤：逗号分隔的项目名，如 sqlparse,click",
+    )
+    parser.add_argument(
+        "--include-backup", action="store_true",
+        help="包含备用样本（默认只跑主选 is_backup=false）",
+    )
     parser.add_argument("--seed", type=int, default=None, help="单一种子")
     parser.add_argument("--seeds", default=None, help="逗号分隔的种子列表，如 42,2024,2025")
     parser.add_argument("--force", action="store_true", help="忽略断点续跑标记")
@@ -111,6 +138,8 @@ class SampleTask:
         sample_id: Optional[str] = None,
         sample: Optional[SampleRecord] = None,
         target_code: str = "",
+        class_name: Optional[str] = None,
+        row_meta: Optional[dict] = None,
     ) -> None:
         self.target_file = target_file
         self.method = method
@@ -119,6 +148,9 @@ class SampleTask:
         self.sample_id = sample_id
         self.sample = sample
         self.target_code = target_code
+        # 阶段五：eval_set CSV 行提供的类名与元数据（loc/cc/分层等）
+        self.class_name = class_name
+        self.row_meta = dict(row_meta or {})
         # Pynguin 需要整模块上下文；这两项只在该配置下使用
         self.module_code = ""
         self.method_range: tuple[int, int] | None = None
@@ -135,10 +167,105 @@ def _resolve_file(raw: str, base: Path) -> Path:
     return cwd_candidate if cwd_candidate.exists() else candidate
 
 
+def _resolve_sample_file(
+    raw: str, base: Path, project: str, version: str
+) -> Path:
+    """
+    解析样本文件路径。
+
+    eval_set CSV 中的 file 是项目内相对路径（如 sqlparse/engine/grouping.py），
+    既不在 CSV 同目录也不在当前目录，需要回退到 data/projects/<project>-<version>/。
+    """
+    path = _resolve_file(raw, base)
+    if path.is_file():
+        return path
+    from config.dataset import get_dataset_config
+
+    root = get_dataset_config().project_root
+    roots: list[Path] = []
+    if project:
+        if version:
+            roots.append(root / f"{project}-{version}")
+        roots.extend(sorted(root.glob(f"{project}-*")))
+    for project_root in roots:
+        candidate = project_root / raw
+        if candidate.is_file():
+            return candidate
+    return path
+
+
+def _parse_csv_list(raw: Optional[str]) -> list[str]:
+    """解析逗号分隔参数为去空格列表"""
+    if not raw:
+        return []
+    return [item.strip() for item in str(raw).split(",") if item.strip()]
+
+
+def _truthy(text: object) -> bool:
+    """CSV 字符串布尔解析（is_backup 列）"""
+    return str(text or "").strip().lower() in ("true", "1", "yes", "on")
+
+
+def _normalize_complexity_filter(raw_values: list[str]) -> set[str]:
+    """把 simple/medium/complex 过滤值映射到评测集口径（简单/中等/复杂）"""
+    from modules.dataset_builder import normalize_level
+
+    return {normalize_level(value) for value in raw_values}
+
+
+def apply_sample_filters(
+    tasks: list[SampleTask], args: argparse.Namespace
+) -> list[SampleTask]:
+    """
+    步骤 49 编排筛选：--sample-ids > --include-backup/--complexity/--projects > --limit。
+
+    说明:
+        - 默认只保留主选样本（is_backup=false），--include-backup 才放行备用；
+        - --sample-ids 精确命中即返回（最高优先级，不再套用其他筛选）；
+        - --limit 在全部筛选之后截取前 N 个。
+    """
+    sample_ids = set(_parse_csv_list(getattr(args, "sample_ids", None)))
+    if sample_ids:
+        return [task for task in tasks if (task.sample_id or "") in sample_ids]
+
+    if not getattr(args, "include_backup", False):
+        tasks = [task for task in tasks if not task.row_meta.get("is_backup")]
+
+    complexity_values = _parse_csv_list(getattr(args, "complexity", None))
+    if complexity_values:
+        from modules.dataset_builder import normalize_level
+
+        wanted = _normalize_complexity_filter(complexity_values)
+        tasks = [
+            task
+            for task in tasks
+            if normalize_level(str(task.row_meta.get("complexity_level", ""))) in wanted
+        ]
+
+    projects = set(_parse_csv_list(getattr(args, "projects", None)))
+    if projects:
+        tasks = [task for task in tasks if task.project in projects]
+
+    limit = getattr(args, "limit", None)
+    if limit is not None:
+        tasks = tasks[: int(limit)]
+    return tasks
+
+
+def _default_samples_csv() -> Path:
+    """阶段五默认样本源：outputs/dataset/eval_set_120.csv"""
+    return load_experiment_config().eval_csv
+
+
 def load_tasks(args: argparse.Namespace) -> list[SampleTask]:
-    """从单文件参数或 CSV 构建样本任务列表"""
-    if args.samples:
-        csv_path = Path(args.samples)
+    """从单文件参数或 CSV 构建样本任务列表，并应用编排筛选开关"""
+    samples_arg = args.samples
+    if not samples_arg and not (args.target_file and args.method):
+        # 步骤 49：既未给 --samples 也未给单文件参数时，回退到默认评测集
+        samples_arg = str(_default_samples_csv())
+
+    if samples_arg:
+        csv_path = Path(samples_arg)
         if not csv_path.is_absolute() and not csv_path.exists():
             csv_path = Path.cwd() / csv_path
         if not csv_path.exists():
@@ -152,16 +279,39 @@ def load_tasks(args: argparse.Namespace) -> list[SampleTask]:
                 if not raw_file or not method:
                     logger.warning("跳过缺少 file/method 的 CSV 行: %s", row)
                     continue
+                project = (row.get("project") or "").strip()
+                commit = (row.get("commit") or "").strip()
+                version = (
+                    (row.get("source_version") or "").strip()
+                    or commit.split("+")[0].strip()
+                )
+                class_name = (row.get("class_name") or "").strip() or None
                 tasks.append(
                     SampleTask(
-                        target_file=_resolve_file(raw_file, csv_path.parent),
+                        target_file=_resolve_sample_file(
+                            raw_file, csv_path.parent, project, version
+                        ),
                         method=method.strip(),
-                        project=(row.get("project") or "").strip(),
-                        commit=(row.get("commit") or "").strip(),
+                        project=project,
+                        commit=commit,
                         sample_id=(row.get("sample_id") or "").strip() or None,
+                        class_name=class_name,
+                        row_meta={
+                            "file": raw_file.strip(),
+                            "class_name": class_name or "",
+                            "loc": (row.get("loc") or "").strip(),
+                            "cyclomatic_complexity": (
+                                row.get("cyclomatic_complexity") or ""
+                            ).strip(),
+                            "complexity_level": (
+                                row.get("complexity_level") or ""
+                            ).strip(),
+                            "function_type": (row.get("function_type") or "").strip(),
+                            "is_backup": _truthy(row.get("is_backup")),
+                        },
                     )
                 )
-        return tasks
+        return apply_sample_filters(tasks, args)
 
     if not args.target_file or not args.method:
         raise ValueError("必须提供 --target-file 与 --method，或使用 --samples")
@@ -169,22 +319,47 @@ def load_tasks(args: argparse.Namespace) -> list[SampleTask]:
 
 
 def materialize_task(task: SampleTask) -> None:
-    """提取方法源码并补齐 SampleRecord"""
+    """提取方法源码并补齐 SampleRecord（类方法用 class_name+method_name 定位）"""
     from scripts.run_baseline import extract_method_source, extract_module_source
 
     if not task.target_file.exists():
         raise FileNotFoundError(f"被测文件不存在: {task.target_file}")
-    target_code, sample = extract_method_source(task.target_file, task.method)
+    qualified = (
+        f"{task.class_name}.{task.method}"
+        if task.class_name and "." not in task.method
+        else task.method
+    )
+    target_code, sample = extract_method_source(task.target_file, qualified)
     if task.project:
         sample.project = task.project
     if task.commit:
         sample.commit = task.commit
     if task.sample_id:
         sample.sample_id = task.sample_id
+    # 阶段五：评测集 CSV 行的静态元数据优先于现算结果（与阶段四标注口径一致）
+    meta = task.row_meta
+    if meta:
+        if meta.get("file"):
+            sample.file = meta["file"]
+        if meta.get("class_name"):
+            sample.class_name = meta["class_name"]
+        if meta.get("method_name"):
+            sample.method_name = meta["method_name"]
+        try:
+            if meta.get("loc"):
+                sample.loc = int(meta["loc"])
+            if meta.get("cyclomatic_complexity"):
+                sample.cyclomatic_complexity = int(meta["cyclomatic_complexity"])
+        except (TypeError, ValueError):
+            pass
+        if meta.get("complexity_level"):
+            sample.complexity_level = meta["complexity_level"]
+        if meta.get("function_type"):
+            sample.function_type = meta["function_type"]
     task.sample = sample
     task.target_code = target_code
     # B3 使用整模块源码；提前算好，避免每个配置重复解析
-    task.module_code, task.method_range = extract_module_source(task.target_file, task.method)
+    task.module_code, task.method_range = extract_module_source(task.target_file, qualified)
 
 
 # ============================================================
@@ -280,6 +455,84 @@ def _create_llm(needed: bool) -> Optional[BaseLLMClient]:
 
 
 # ============================================================
+# 3.1 步骤 49：运行 manifest 与失败归因落盘
+# ============================================================
+def write_run_manifest(
+    run_id: str,
+    config_name: str,
+    seed: int,
+    profile,
+    tasks: list[SampleTask],
+    args: argparse.Namespace,
+    started_at: str,
+) -> Path:
+    """
+    每次运行在 outputs/experiments/<run_id>/ 写 manifest.json：
+    模型名、config、seed、样本数、筛选条件、开始时间。
+    """
+    settings = get_settings()
+    exp_config = load_experiment_config()
+    manifest = {
+        "run_id": run_id,
+        "config": config_name,
+        "seed": seed,
+        "model_name": settings.model.model_name if profile.source == "llm" else "",
+        "source": profile.source,
+        "sample_count": len(tasks),
+        "sample_ids": [task.sample_id or task.method for task in tasks],
+        "filters": {
+            "limit": getattr(args, "limit", None),
+            "sample_ids": _parse_csv_list(getattr(args, "sample_ids", None)),
+            "complexity": _parse_csv_list(getattr(args, "complexity", None)),
+            "projects": _parse_csv_list(getattr(args, "projects", None)),
+            "include_backup": bool(getattr(args, "include_backup", False)),
+            "samples_csv": args.samples or str(_default_samples_csv()),
+        },
+        "started_at": started_at,
+    }
+    run_dir = exp_config.experiments_dir / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    path = run_dir / "manifest.json"
+    path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+def write_run_failures(run_id: str, rows: list[dict]) -> Optional[Path]:
+    """
+    把本次运行中失败的样本按 fail_reason 分类落盘（不中断整体实验）。
+
+    分类口径与 scripts/aggregate_results.py 的失败归因保持一致。
+    """
+    from scripts.aggregate_results import classify_fail_reason
+
+    failed = [row for row in rows if row.get("status") == "failed"]
+    if not failed:
+        return None
+    exp_config = load_experiment_config()
+    run_dir = exp_config.experiments_dir / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    path = run_dir / "failures.csv"
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=["config", "seed", "sample_id", "fail_category", "fail_reason"],
+        )
+        writer.writeheader()
+        for row in failed:
+            reason = row.get("fail_reason", "")
+            writer.writerow(
+                {
+                    "config": row.get("config", ""),
+                    "seed": row.get("seed", ""),
+                    "sample_id": row.get("sample_id", ""),
+                    "fail_category": classify_fail_reason(reason),
+                    "fail_reason": reason,
+                }
+            )
+    return path
+
+
+# ============================================================
 # 4. 主流程
 # ============================================================
 def main(argv: Optional[Iterable[str]] = None) -> int:
@@ -339,6 +592,9 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                     settings.model.model_name if profile.source == "llm" else None
                 ),
             )
+            started_at = datetime.now().isoformat(timespec="seconds")
+            write_run_manifest(run_id, config_name, seed, profile, tasks, args, started_at)
+            run_rows: list[dict] = []
             for task in tasks:
                 if not args.force and recorder.is_done(
                     run_id, task.sample.sample_id, config_name
@@ -346,7 +602,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                     logger.info(
                         "跳过已完成任务 %s / %s / %s", config_name, seed, task.sample.sample_id
                     )
-                    rows.append(
+                    run_rows.append(
                         _row_from_result(
                             config_name, seed, task, None, status_override="already_done"
                         )
@@ -371,14 +627,19 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                         method_line_range=task.method_range if use_module else None,
                     )
                     result = pipeline.run()
-                    rows.append(_row_from_result(config_name, seed, task, result))
+                    run_rows.append(_row_from_result(config_name, seed, task, result))
                 except Exception as exc:  # noqa: BLE001 - 单任务失败不中断整批
                     logger.exception("任务异常 %s / %s / %s", config_name, seed, task.sample.sample_id)
-                    rows.append(
+                    run_rows.append(
                         _row_from_result(
                             config_name, seed, task, None, status_override="failed"
                         ) | {"fail_reason": f"{type(exc).__name__}: {exc}"}
                     )
+            # 失败样本按 fail_reason 分类落盘（步骤 49 / 51 的数据源之一）
+            failure_path = write_run_failures(run_id, run_rows)
+            if failure_path:
+                logger.info("失败归因已落盘: %s", failure_path)
+            rows.extend(run_rows)
 
     _print_summary(rows)
     csv_path = _write_summary_csv(rows, args.output_csv)
