@@ -32,7 +32,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
+from typing import Any
 
 try:
     import pytest
@@ -45,6 +47,184 @@ from modules.executor import _module_level_names
 from modules.mutator import Mutator
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# 变异体并行执行：顶层 worker（必须模块级可 pickle，Windows spawn 要求）
+# ---------------------------------------------------------------------------
+def _worker_run_one_mutant(
+    mutant_dict: dict[str, Any],
+    target_code: str,
+    test_code: str,
+    timeout_seconds: int,
+) -> dict[str, Any]:
+    """
+    并行 worker：跑一个变异体。返回 {mutant_id, killed_status}。
+
+    设计说明：
+    - 必须是顶层函数（Windows ProcessPoolExecutor spawn 模式不能 pickle 实例方法）
+    - 参数全部显式传入（不依赖 self / 模块级 import 副作用）
+    - mutant_dict 是 MutationInfo.to_dict() 产物（可 pickle），worker 里重建 MutationInfo
+    - 所有异常都回传 error，永远不抛到主进程导致整个 pool 崩溃
+    """
+    # 延迟导入（子进程隔离环境，显式声明依赖）
+    import ast as _ast
+    import astunparse as _astunparse
+    import os as _os
+    import shutil as _shutil
+    import subprocess as _subprocess
+    import sys as _sys
+    import tempfile as _tempfile
+
+    from models.result import MutationInfo as _MI
+
+    mutant = _MI(**mutant_dict)
+
+    # --- 1. AST 级注入（逻辑同 _inject_mutant_ast，内联避免类依赖） ---
+    try:
+        tree = _ast.parse(target_code)
+    except SyntaxError:
+        return {"mutant_id": mutant.mutant_id, "killed_status": "error"}
+
+    lineno = _extract_lineno_static(mutant.location)
+    injected = _walk_and_mutate_static(tree, lineno, mutant.operator, mutant)
+    if injected:
+        mutated_source = _astunparse.unparse(tree).strip()
+    else:
+        # 兜底：字符串替换
+        original = mutant.original_code.strip()
+        mutated = mutant.mutated_code.strip()
+        mutated_source = target_code.replace(original, mutated, 1) if original in target_code else target_code
+
+    # --- 2. 写临时文件 ---
+    tmp_dir = _tempfile.mkdtemp(prefix=f"mutant_{mutant.mutant_id}_")
+    unique_tag = _os.path.basename(tmp_dir)
+    target_file = _os.path.join(tmp_dir, f"target_{unique_tag}.py")
+    test_file = _os.path.join(tmp_dir, f"test_{unique_tag}.py")
+
+    try:
+        with open(target_file, "w", encoding="utf-8") as f:
+            f.write(mutated_source)
+
+        # 测试代码准备（关键！：_prepare_test_code 做 import 重绑定，
+        # 确保测试里的被测符号指向变异模块而不是原模块；
+        # 串行路径的 _test_single_mutant 里也调了这步，口径必须一致）
+        from modules.mutation_tester import MutationTester as _MT
+        prepared_test = _MT._prepare_test_code(test_code, target_file)
+        with open(test_file, "w", encoding="utf-8") as f:
+            f.write(prepared_test)
+
+        # --- 3. 跑 pytest ---
+        cmd = [
+            _sys.executable, "-m", "pytest",
+            "-q", "-x", "--tb=no", "--no-header",
+            "-p", "no:warnings", "-p", "no:cacheprovider",
+            test_file,
+        ]
+        try:
+            proc = _subprocess.run(
+                cmd, cwd=tmp_dir, timeout=timeout_seconds, capture_output=True,
+            )
+            ret = proc.returncode
+        except _subprocess.TimeoutExpired:
+            return {"mutant_id": mutant.mutant_id, "killed_status": "killed"}  # 超时按杀死
+
+        if ret == 0:
+            return {"mutant_id": mutant.mutant_id, "killed_status": "alive"}
+        if ret == 1:
+            return {"mutant_id": mutant.mutant_id, "killed_status": "killed"}
+        # ret >= 2 是 collection/内部错误
+        return {"mutant_id": mutant.mutant_id, "killed_status": "error"}
+    except Exception as exc:  # noqa: BLE001
+        return {"mutant_id": mutant.mutant_id, "killed_status": "error", "_err": str(exc)[:80]}
+    finally:
+        try:
+            _shutil.rmtree(tmp_dir)
+        except Exception:
+            pass
+
+
+def _extract_lineno_static(location: str) -> int:
+    import re as _re
+    m = _re.search(r"第(\d+)行", location)
+    return int(m.group(1)) if m else -1
+
+
+def _walk_and_mutate_static(tree, lineno: int, operator: str, mutant) -> bool:
+    """worker 侧精简版 AST 变异（不依赖 MutationTester 实例）"""
+    import ast as _ast
+    import astunparse as _astunparse
+
+    def _match_op(node, op: str) -> bool:
+        if op == "ROR": return isinstance(node, _ast.Compare)
+        if op == "AOR": return isinstance(node, (_ast.BinOp, _ast.AugAssign))
+        if op == "CRP": return isinstance(node, _ast.Constant)
+        if op == "LCR": return isinstance(node, (_ast.If, _ast.While))
+        if op == "SDL": return isinstance(node, _ast.Expr) and isinstance(getattr(node, "value", None), _ast.Call)
+        return False
+
+    for node in _ast.walk(tree):
+        if not _match_op(node, operator): continue
+        if getattr(node, "lineno", -1) != lineno: continue
+        try:
+            nu = _astunparse.unparse(node).strip()
+        except Exception:
+            continue
+
+        if operator == "LCR":
+            orig = mutant.original_code.strip()
+            if orig.startswith("if "): orig = orig[3:].strip()
+            elif orig.startswith("while "): orig = orig[6:].strip()
+            tu = _astunparse.unparse(node.test).strip()
+            if tu != orig: continue
+            node.test = _ast.UnaryOp(op=_ast.Not(), operand=node.test)
+            return True
+
+        if operator == "SDL":
+            parent_body, idx = _find_parent_static(tree, node)
+            if parent_body is not None and idx >= 0:
+                parent_body[idx] = _ast.Pass()
+                return True
+            continue
+
+        if nu != mutant.original_code.strip(): continue
+
+        # 应用变异
+        import copy as _copy
+        if operator == "ROR" and isinstance(node, _ast.Compare):
+            from modules.mutator import Mutator as _Mut
+            for i, op in enumerate(node.ops):
+                if type(op) not in _Mut.ROR_MAP: continue
+                cand = _copy.deepcopy(node)
+                cand.ops[i] = _Mut.ROR_MAP[type(op)]()
+                if _astunparse.unparse(cand).strip() == mutant.mutated_code.strip():
+                    node.ops[i] = _Mut.ROR_MAP[type(op)]()
+                    return True
+        if operator == "AOR" and isinstance(node, (_ast.BinOp, _ast.AugAssign)):
+            from modules.mutator import Mutator as _Mut
+            if isinstance(node, _ast.BinOp) and type(node.op) in _Mut.AOR_MAP:
+                node.op = _Mut.AOR_MAP[type(node.op)]()
+            elif isinstance(node, _ast.AugAssign) and type(node.op) in _Mut.AUGASSIGN_MAP:
+                node.op = _Mut.AUGASSIGN_MAP[type(node.op)]()
+            return True
+        if operator == "CRP" and isinstance(node, _ast.Constant):
+            try:
+                node.value = eval(mutant.mutated_code.strip())
+                return True
+            except Exception:
+                pass
+    return False
+
+
+def _find_parent_static(tree, target):
+    import ast as _ast
+    for node in _ast.walk(tree):
+        for fname, fval in _ast.iter_fields(node):
+            if isinstance(fval, list):
+                for i, item in enumerate(fval):
+                    if item is target:
+                        return fval, i
+    return None, -1
 
 
 class MutationTester:
@@ -96,6 +276,55 @@ class MutationTester:
         self._sampling_enabled: bool = self.config.enable_mutation_sampling
         self._sampling_ratio: float = self.config.mutation_sampling_ratio
         self._sampling_min_count: int = self.config.mutation_sampling_min_count
+
+    # --------------------------------------------------------
+    # 并发决策
+    # --------------------------------------------------------
+    @staticmethod
+    def _decide_workers(mutant_count: int) -> int:
+        """
+        三层守卫决定并行 worker 数：
+
+        层1: 不超过 cpu_count - 1（留1核给主进程）
+        层2: Windows spawn 开销是 Linux fork 的 2 倍 → Windows 强制 ÷2
+        层3: 内存守卫 —— psutil 检测已用内存 > 90% → 自动降为 1
+        层4: 环境变量 MUTATION_PARALLEL_WORKERS 可覆盖
+        层5: 变异体 < 4 时不并行（启动进程开销 > 收益）
+        """
+        # 层5: 太少就不并
+        if mutant_count < 4:
+            return 1
+
+        # 层1: cpu - 1
+        cpu = os.cpu_count() or 4
+        workers = cpu - 1
+
+        # 层4: 环境变量覆盖
+        override = os.getenv("MUTATION_PARALLEL_WORKERS")
+        if override:
+            try:
+                workers = min(workers, max(1, int(override)))
+            except ValueError:
+                pass
+
+        # 层2: Windows spawn 降半
+        if sys.platform == "win32":
+            workers = max(1, workers // 2)
+
+        # 层3: 内存守卫（psutil 可选）
+        try:
+            import psutil  # type: ignore
+            mem_pct = psutil.virtual_memory().percent
+            if mem_pct > 90:
+                workers = 1
+            elif mem_pct > 80:
+                workers = max(1, workers // 2)
+        except ImportError:
+            pass
+
+        # 变异体数不能超过 workers（不然白开空进程）
+        workers = min(workers, mutant_count)
+        return workers if workers >= 2 else 1
 
     # --------------------------------------------------------
     # 主入口
@@ -176,7 +405,7 @@ class MutationTester:
                 self._sampling_min_count, actual_seed,
             )
 
-        # === 逐变异体测试 ===
+        # === 逐变异体测试（并行 + 回退串行） ===
         results: list[MutationInfo] = []
         killed_count = 0
         survived_count = 0
@@ -185,23 +414,72 @@ class MutationTester:
         target_code = target_code.strip()
         test_code = test_code.strip()
 
-        for mutant in mutants:
-            try:
-                is_killed = self._test_single_mutant(mutant, target_code, test_code)
-                if is_killed:
-                    mutant.kill_status = "killed"
-                    killed_count += 1
-                else:
-                    mutant.kill_status = "alive"
-                    survived_count += 1
-            except Exception as e:
-                logger.warning(
-                    "MutationTester: 变异体 %s 执行出错: %s", mutant.mutant_id, e
-                )
-                mutant.kill_status = "error"  # 特殊标记：执行出错
-                error_count += 1
+        workers = self._decide_workers(len(mutants))
+        logger.info(
+            "MutationTester: %d 个变异体, workers=%d (platform=%s, cpu=%d)",
+            len(mutants), workers, sys.platform, os.cpu_count() or 0,
+        )
 
-            results.append(mutant)
+        # --- 并行路径 ---
+        if workers >= 2:
+            mutant_by_id = {m.mutant_id: m for m in mutants}
+            mutant_dicts = [m.model_dump() for m in mutants]
+
+            parallel_ok = True
+            try:
+                with ProcessPoolExecutor(max_workers=workers) as pool:
+                    future_map = {
+                        pool.submit(
+                            _worker_run_one_mutant, md, target_code, test_code, self._timeout_seconds
+                        ): md["mutant_id"]
+                        for md in mutant_dicts
+                    }
+                    for future in as_completed(future_map):
+                        mid = future_map[future]
+                        try:
+                            outcome = future.result()
+                        except Exception as exc:  # noqa: BLE001 — worker 顶层兜底后仍抛才算真崩
+                            logger.warning("MutationTester: worker 进程崩了 %s: %s", mid, exc)
+                            outcome = {"mutant_id": mid, "killed_status": "error"}
+                        status = outcome["killed_status"]
+                        m = mutant_by_id[mid]
+                        m.kill_status = status
+                        if status == "killed":
+                            killed_count += 1
+                        elif status == "alive":
+                            survived_count += 1
+                        else:
+                            error_count += 1
+                        results.append(m)
+            except Exception as exc:  # noqa: BLE001 — 并行层整体炸了，回退串行
+                logger.warning(
+                    "MutationTester: ProcessPoolExecutor 启动失败（%s），回退串行", exc,
+                )
+                parallel_ok = False
+
+            if parallel_ok:
+                # 按原始顺序排好（as_completed 返回顺序不定）
+                order = {m.mutant_id: i for i, m in enumerate(mutants)}
+                results.sort(key=lambda m: order.get(m.mutant_id, 999))
+
+        # --- 串行路径（workers==1 或并行回退） ---
+        if workers == 1 or (workers >= 2 and not parallel_ok):
+            for mutant in mutants:
+                try:
+                    is_killed = self._test_single_mutant(mutant, target_code, test_code)
+                    if is_killed:
+                        mutant.kill_status = "killed"
+                        killed_count += 1
+                    else:
+                        mutant.kill_status = "alive"
+                        survived_count += 1
+                except Exception as e:
+                    logger.warning(
+                        "MutationTester: 变异体 %s 执行出错: %s", mutant.mutant_id, e
+                    )
+                    mutant.kill_status = "error"
+                    error_count += 1
+                results.append(mutant)
 
         # === 计算 MS ===
         # 口径说明：MS = killed / 本次实际执行数 × 100%，不排除等价变异体；
