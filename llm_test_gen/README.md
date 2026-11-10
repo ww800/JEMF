@@ -454,7 +454,7 @@ EXP_* 开关（`config/experiment.py`，`.env` 可覆盖）：
 | `LLM_MAX_TOKENS` | `2048` | 单次最大输出 token |
 | `LLM_MAX_TOKEN_BUDGET` | `8000` | **单方法 Token 预算**（超预算终止迭代） |
 | `LLM_TIMEOUT` | `60` | 请求超时（秒） |
-| `LLM_CALL_DEADLINE` | `600` | 单次调用墙钟上限（秒），超时即中断重试，防止整批挂死 |
+| `LLM_CALL_DEADLINE` | `300` | 单次调用墙钟上限（秒），超时即中断重试，防止整批挂死 |
 | `LLM_ENABLE_RESPONSE_CACHE` | `true` | 磁盘响应缓存开关 |
 | `ITER_MAX_EXEC_ROUNDS` | `5` | 执行反馈最大轮次 |
 | `ITER_MAX_MUTATION_ROUNDS` | `3` | 变异反馈最大轮次 |
