@@ -19,6 +19,7 @@ import argparse
 import csv
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 from typing import Iterable, Optional
@@ -80,6 +81,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--force", action="store_true", help="忽略断点续跑标记")
     parser.add_argument("--dry-run", action="store_true", help="只打印任务清单，不执行")
     parser.add_argument("--output-csv", default=None, help="汇总 CSV 输出路径")
+    parser.add_argument(
+        "--llm-concurrency",
+        type=int,
+        default=25,
+        help="外层 LLM 并发门控：同时最多多少个 run 各自独立调 LLM（默认 25，实测 Ark 25 路零 429）",
+    )
     return parser
 
 
@@ -582,64 +589,104 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         return 0
 
     rows: list[dict] = []
-    for config_name in config_names:
-        profile = get_profile(config_name)
-        for seed in seeds:
-            run_id = recorder.build_run_id(
-                config_name,
-                seed,
-                model_name=(
-                    settings.model.model_name if profile.source == "llm" else None
-                ),
-            )
-            started_at = datetime.now().isoformat(timespec="seconds")
-            write_run_manifest(run_id, config_name, seed, profile, tasks, args, started_at)
-            run_rows: list[dict] = []
-            for task in tasks:
-                if not args.force and recorder.is_done(
-                    run_id, task.sample.sample_id, config_name
-                ):
-                    logger.info(
-                        "跳过已完成任务 %s / %s / %s", config_name, seed, task.sample.sample_id
-                    )
-                    run_rows.append(
-                        _row_from_result(
-                            config_name, seed, task, None, status_override="already_done"
-                        )
-                    )
-                    continue
+    # 外层 config×seed 串行 + 内层 task 层 ThreadPoolExecutor 并发
+    # 线程数 = --llm-concurrency（默认 25，实测 Ark 25 路零 429）
+    concurrency = max(1, args.llm_concurrency)
+    print(f"[并发门控] 启用 ThreadPoolExecutor，max_workers={concurrency}（实测 Ark 25 路零 429）")
 
-                try:
-                    # B3（Pynguin）以整模块为输入，其余配置以单方法为输入
-                    use_module = profile.source == "pynguin"
-                    pipeline = Pipeline(
-                        target_code=(
-                            task.module_code or task.target_code
-                        ) if use_module else task.target_code,
-                        sample=task.sample,
-                        config_name=config_name,
-                        seed=seed,
-                        recorder=recorder,
-                        llm_client=llm_client,
-                        run_id=run_id,
-                        force=args.force,
-                        target_file=task.target_file,
-                        method_line_range=task.method_range if use_module else None,
+    def _run_one_task(
+        config_name: str,
+        seed: int,
+        task: SampleTask,
+        profile: ProfileConfig,
+        recorder: Recorder,
+        llm_client: Optional[BaseLLMClient],
+        run_id: str,
+        force: bool,
+    ) -> dict:
+        """线程 worker：跑一个 task，返回 row dict"""
+        # B3（Pynguin）以整模块为输入，其余配置以单方法为输入
+        use_module = profile.source == "pynguin"
+        pipeline = Pipeline(
+            target_code=(
+                task.module_code or task.target_code
+            ) if use_module else task.target_code,
+            sample=task.sample,
+            config_name=config_name,
+            seed=seed,
+            recorder=recorder,
+            llm_client=llm_client,
+            run_id=run_id,
+            force=force,
+            target_file=task.target_file,
+            method_line_range=task.method_range if use_module else None,
+        )
+        result = pipeline.run()
+        return _row_from_result(config_name, seed, task, result)
+
+    with ThreadPoolExecutor(max_workers=concurrency) as executor:
+        for config_name in config_names:
+            profile = get_profile(config_name)
+            for seed in seeds:
+                run_id = recorder.build_run_id(
+                    config_name,
+                    seed,
+                    model_name=(
+                        settings.model.model_name if profile.source == "llm" else None
+                    ),
+                )
+                started_at = datetime.now().isoformat(timespec="seconds")
+                write_run_manifest(run_id, config_name, seed, profile, tasks, args, started_at)
+                run_rows: list[dict] = []
+                pending_futures = {}
+
+                for task in tasks:
+                    if not args.force and recorder.is_done(
+                        run_id, task.sample.sample_id, config_name
+                    ):
+                        logger.info(
+                            "跳过已完成任务 %s / %s / %s", config_name, seed, task.sample.sample_id
+                        )
+                        run_rows.append(
+                            _row_from_result(
+                                config_name, seed, task, None, status_override="already_done"
+                            )
+                        )
+                        continue
+
+                    future = executor.submit(
+                        _run_one_task,
+                        config_name, seed, task, profile, recorder, llm_client, run_id, args.force,
                     )
-                    result = pipeline.run()
-                    run_rows.append(_row_from_result(config_name, seed, task, result))
-                except Exception as exc:  # noqa: BLE001 - 单任务失败不中断整批
-                    logger.exception("任务异常 %s / %s / %s", config_name, seed, task.sample.sample_id)
-                    run_rows.append(
-                        _row_from_result(
-                            config_name, seed, task, None, status_override="failed"
-                        ) | {"fail_reason": f"{type(exc).__name__}: {exc}"}
-                    )
-            # 失败样本按 fail_reason 分类落盘（步骤 49 / 51 的数据源之一）
-            failure_path = write_run_failures(run_id, run_rows)
-            if failure_path:
-                logger.info("失败归因已落盘: %s", failure_path)
-            rows.extend(run_rows)
+                    pending_futures[future] = task
+
+                # 收集并发结果
+                for future in as_completed(pending_futures):
+                    task = pending_futures[future]
+                    try:
+                        row = future.result()
+                        run_rows.append(row)
+                        logger.info(
+                            "任务完成 %s / %s / %s → status=%s",
+                            config_name, seed, task.sample.sample_id,
+                            row.get("status", "unknown"),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - 单任务失败不中断整批
+                        logger.exception(
+                            "任务异常 %s / %s / %s",
+                            config_name, seed, task.sample.sample_id,
+                        )
+                        run_rows.append(
+                            _row_from_result(
+                                config_name, seed, task, None, status_override="failed"
+                            ) | {"fail_reason": f"{type(exc).__name__}: {exc}"}
+                        )
+
+                # 失败样本按 fail_reason 分类落盘（步骤 49 / 51 的数据源之一）
+                failure_path = write_run_failures(run_id, run_rows)
+                if failure_path:
+                    logger.info("失败归因已落盘: %s", failure_path)
+                rows.extend(run_rows)
 
     _print_summary(rows)
     csv_path = _write_summary_csv(rows, args.output_csv)

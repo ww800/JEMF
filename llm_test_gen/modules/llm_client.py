@@ -14,6 +14,7 @@
 
 import hashlib
 import json
+import random
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -330,8 +331,10 @@ class OpenAICompatibleClient(BaseLLMClient):
                 return LLMResponse(text=cached.get("text", ""), token_usage=usage, cache_hit=True)
 
         last_exception: Optional[Exception] = None
+        # 循环上限：普通错误 self._max_retries 次，429 限流最多 5 次
+        max_attempts = max(self._max_retries, 5)
 
-        for attempt in range(1, self._max_retries + 1):
+        for attempt in range(1, max_attempts + 1):
             try:
                 resp = self._client.chat.completions.create(
                     model=self._model_name,
@@ -379,30 +382,48 @@ class OpenAICompatibleClient(BaseLLMClient):
                 last_exception = e
                 print(f"[警告] 连接失败（第 {attempt}/{self._max_retries} 次）: {e}")
                 print(f"  请检查 Ollama 服务是否已启动: {self._base_url}")
+                if attempt >= self._max_retries:
+                    break  # 普通错误到 max_retries 次就放弃，不白跑 5 次
 
             except APITimeoutError as e:
                 last_exception = e
                 print(f"[警告] 请求超时（第 {attempt}/{self._max_retries} 次）: {e}")
                 print(f"  当前超时设置: {self._timeout}s，可适当增大 timeout 配置")
+                if attempt >= self._max_retries:
+                    break
 
             except RateLimitError as e:
                 last_exception = e
-                print(f"[警告] 触发限流（第 {attempt}/{self._max_retries} 次）: {e}")
-                print("  请降低请求频率或检查 API 配额")
+                # 429 专用：更多重试 + 更长退避（2s→4s→8s→16s→32s）
+                # 普通错误 3 次就放弃，但 429 是服务端说"稍等就好"，值得多等几次
+                print(f"[警告] 触发限流（第 {attempt}/5 次）: {e}")
+
+                if attempt < 5:
+                    wait_time = min(2 ** attempt, 32) + random.uniform(0, 1)  # 加 0~1s 抖动防惊群
+                    print(f"  {wait_time:.1f}s 后重试...")
+                    time.sleep(wait_time)
+                    continue  # 跳过下面通用退避，走自己的长退避
+
+                # 429 耗尽 5 次，直接抛
+                raise RuntimeError(
+                    f"触发 API 限流，已重试 5 次仍未恢复。最后错误: {e}"
+                ) from e
 
             except Exception as e:
                 last_exception = e
                 print(f"[警告] 未知异常（第 {attempt}/{self._max_retries} 次）: {type(e).__name__}: {e}")
+                if attempt >= self._max_retries:
+                    break
 
-            # 指数退避等待（最后一次不需要等待）
-            if attempt < self._max_retries:
+            # 普通错误的通用指数退避（最后一次不需要等待）
+            if attempt < max_attempts:
                 wait_time = 2 ** (attempt - 1)  # 1s, 2s, 4s ...
                 print(f"  {wait_time}s 后重试...")
                 time.sleep(wait_time)
 
         # 所有重试均失败
         raise RuntimeError(
-            f"模型调用失败，已重试 {self._max_retries} 次仍未成功。"
+            f"模型调用失败，已重试 {max_attempts} 次仍未成功。"
             f"最后错误: {last_exception}"
         ) from last_exception
 
