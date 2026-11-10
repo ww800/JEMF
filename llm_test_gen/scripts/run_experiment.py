@@ -542,7 +542,39 @@ def write_run_failures(run_id: str, rows: list[dict]) -> Optional[Path]:
 # ============================================================
 # 4. 主流程
 # ============================================================
+def _preflight_check() -> None:
+    """
+    启动自检（fail-fast）：coverage / sqlite3 可用性检查。
+
+    背景：云端 IDE 注入的 LD_LIBRARY_PATH 可能带旧版 libsqlite3，
+    导致 coverage 运行时 _sqlite3 符号缺失，SC/BC 静默记 0。
+    与其跑完几小时才发现指标全 0，不如启动时直接失败。
+    """
+    try:
+        import coverage  # noqa: F401
+
+        import sqlite3
+
+        # 实际触发 _sqlite3 C 扩展加载（符号缺失在这一步暴露，仅 import 不够）
+        conn = sqlite3.connect(":memory:")
+        conn.execute("SELECT 1")
+        conn.close()
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"[启动自检失败] coverage/sqlite3 异常: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        print(
+            "常见原因：环境注入了旧版 libsqlite3（云端 IDE 常见）。修复：\n"
+            "  export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH\n"
+            "  （建议写入 ~/.bashrc 固化）",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+
+
 def main(argv: Optional[Iterable[str]] = None) -> int:
+    _preflight_check()
     args = build_parser().parse_args(list(argv) if argv is not None else None)
     settings = get_settings()
 
