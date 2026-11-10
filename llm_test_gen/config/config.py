@@ -128,6 +128,14 @@ class ModelConfig(BaseModel):
         gt=0,
         description="请求超时时间（秒）；本地小模型单次生成常超过 60s，默认放宽",
     )
+    call_deadline: int = Field(
+        default=600,
+        gt=0,
+        description=(
+            "单次调用墙钟上限（秒）；超过即中断并按失败重试，"
+            "防止服务端保持连接但不返回数据导致整批实验挂死"
+        ),
+    )
     enable_response_cache: bool = Field(
         default=True,
         description="是否启用 LLM 原始响应磁盘缓存（按 prompt 哈希命中即复用）",
@@ -321,6 +329,7 @@ def get_settings() -> Settings:
             max_tokens=_env_int("LLM_MAX_TOKENS", 2048),
             max_token_budget=_env_int("LLM_MAX_TOKEN_BUDGET", MAX_TOKEN_BUDGET),
             timeout=_env_int("LLM_TIMEOUT", 300),
+            call_deadline=_env_int("LLM_CALL_DEADLINE", 600),
             enable_response_cache=_env_bool("LLM_ENABLE_RESPONSE_CACHE", True),
         ),
         iteration=IterationConfig(

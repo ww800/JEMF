@@ -14,14 +14,17 @@
 
 import hashlib
 import json
+import queue
 import random
+import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Callable, Iterator, Optional, TypeVar
 
+import httpx
 from openai import OpenAI, APIConnectionError, APITimeoutError, RateLimitError
 
 from config.config import get_settings
@@ -146,6 +149,49 @@ def save_cached_response(cache_key: str, payload: dict) -> Path:
 
 
 # ============================================================
+# 0.2 单次调用墙钟护栏（服务端只连不回时兜底）
+# ============================================================
+T = TypeVar("T")
+
+
+class LLMCallDeadlineExceeded(RuntimeError):
+    """单次 LLM 请求超过墙钟上限（read timeout 失效时的兜底异常）"""
+
+
+def _call_with_deadline(func: Callable[[], T], deadline_seconds: float) -> T:
+    """
+    在独立 daemon 线程中执行 func，超过 deadline_seconds 抛 LLMCallDeadlineExceeded。
+
+    背景：httpx 的 read timeout 只在"读不到下一块数据"时重新计时，
+    服务端保持 TCP 连接但整段不返回数据时可能长时间不触发，
+    曾出现单次调用挂 31 分钟、整批实验作废的情况。
+    这里用墙钟上限兜底，保证单次调用有硬边界。
+
+    注意：超时后工作线程无法被强制终止，以 daemon 线程运行，
+    不会阻塞进程退出；其占用的连接随进程结束释放。
+    """
+    box: "queue.Queue[tuple[bool, object]]" = queue.Queue(maxsize=1)
+
+    def _worker() -> None:
+        try:
+            box.put((True, func()))
+        except BaseException as exc:  # noqa: BLE001 - 原样回传给调用线程
+            box.put((False, exc))
+
+    threading.Thread(target=_worker, name="llm-call", daemon=True).start()
+    try:
+        ok, payload = box.get(timeout=deadline_seconds)
+    except queue.Empty:
+        raise LLMCallDeadlineExceeded(
+            f"单次 LLM 调用超过 {deadline_seconds:g}s 墙钟上限，已中断等待"
+        ) from None
+    if ok:
+        return payload  # type: ignore[return-value]
+    assert isinstance(payload, BaseException)
+    raise payload
+
+
+# ============================================================
 # 1. 抽象基类：规范 LLM 客户端接口
 # ============================================================
 class BaseLLMClient(ABC):
@@ -246,13 +292,24 @@ class OpenAICompatibleClient(BaseLLMClient):
         self._max_tokens: int = max_tokens or settings.model.max_tokens
         self._timeout: int = timeout or settings.model.timeout
         self._max_retries: int = max_retries
+        self._call_deadline: float = settings.model.call_deadline
         self._keep_alive: str = keep_alive
 
         # 初始化 OpenAI 客户端实例
+        # - max_retries=0：关闭 SDK 内部重试。SDK 默认会自行重试 2 次，
+        #   一次 300s 超时会被放大成 900s+，再叠加外层重试就表现为"挂死且无日志"。
+        # - timeout 用显式 httpx.Timeout：read 只是单次读等待上限，
+        #   服务端持续发心跳/小块数据时不会触发；硬边界由 _call_with_deadline 保证。
         self._client: OpenAI = OpenAI(
             base_url=self._base_url,
             api_key=self._api_key,
-            timeout=self._timeout,
+            timeout=httpx.Timeout(
+                connect=10.0,
+                read=float(self._timeout),
+                write=60.0,
+                pool=10.0,
+            ),
+            max_retries=0,
         )
 
         # 累计 token 统计（变更11.1：按方法累计 TC 的基础；
@@ -336,11 +393,14 @@ class OpenAICompatibleClient(BaseLLMClient):
 
         for attempt in range(1, max_attempts + 1):
             try:
-                resp = self._client.chat.completions.create(
-                    model=self._model_name,
-                    messages=messages,
-                    temperature=temp,
-                    max_tokens=tokens,
+                resp = _call_with_deadline(
+                    lambda: self._client.chat.completions.create(
+                        model=self._model_name,
+                        messages=messages,
+                        temperature=temp,
+                        max_tokens=tokens,
+                    ),
+                    self._call_deadline,
                 )
 
                 # 提取生成文本
@@ -389,6 +449,12 @@ class OpenAICompatibleClient(BaseLLMClient):
                 last_exception = e
                 print(f"[警告] 请求超时（第 {attempt}/{self._max_retries} 次）: {e}")
                 print(f"  当前超时设置: {self._timeout}s，可适当增大 timeout 配置")
+                if attempt >= self._max_retries:
+                    break
+
+            except LLMCallDeadlineExceeded as e:
+                last_exception = e
+                print(f"[超时护栏] 第 {attempt}/{self._max_retries} 次超时: {e}")
                 if attempt >= self._max_retries:
                     break
 
