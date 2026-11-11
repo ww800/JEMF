@@ -17,6 +17,7 @@ LLM_API_KEY=ollama
 LLM_MODEL_NAME=qwen2.5-coder:3b
 LLM_TEMPERATURE=0.2
 LLM_MAX_TOKENS=2048
+LLM_THINKING_BUDGET=3000
 LLM_MAX_TOKEN_BUDGET=8000
 LLM_TIMEOUT=60
 LLM_ENABLE_RESPONSE_CACHE=true
@@ -117,6 +118,23 @@ class ModelConfig(BaseModel):
         default=2048,
         gt=0,
         description="单次生成最大 token 数",
+    )
+    thinking_budget: int = Field(
+        default=3000,
+        ge=0,
+        description=(
+            "推理模型单次调用的思维链 token 预算（默认 3000）；>0 时以 "
+            "max_completion_tokens = max_tokens + thinking_budget 下发，"
+            "Ark 推理模型会将思维链计入该上限；0 表示不额外限制"
+        ),
+    )
+    thinking_escalation_factor: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            "截断升档系数：输出因 finish_reason=length 被截断时，"
+            "将思维链预算放大该倍数立即重试一次（默认 3，即 3000→9000）"
+        ),
     )
     max_token_budget: int = Field(
         default=MAX_TOKEN_BUDGET,
@@ -327,6 +345,8 @@ def get_settings() -> Settings:
             model_name=_env_str("LLM_MODEL_NAME", "qwen2.5-coder:3b"),
             temperature=_env_float("LLM_TEMPERATURE", DEFAULT_TEMPERATURE),
             max_tokens=_env_int("LLM_MAX_TOKENS", 2048),
+            thinking_budget=_env_int("LLM_THINKING_BUDGET", 3000),
+            thinking_escalation_factor=_env_int("LLM_THINKING_ESCALATION_FACTOR", 3),
             max_token_budget=_env_int("LLM_MAX_TOKEN_BUDGET", MAX_TOKEN_BUDGET),
             timeout=_env_int("LLM_TIMEOUT", 300),
             call_deadline=_env_int("LLM_CALL_DEADLINE", 300),
@@ -435,6 +455,8 @@ def print_config() -> None:
     print(f"  model_name:            {settings.model.model_name}")
     print(f"  temperature:           {settings.model.temperature}")
     print(f"  max_tokens:            {settings.model.max_tokens}")
+    print(f"  thinking_budget:       {settings.model.thinking_budget}")
+    print(f"  thinking_escalation:   x{settings.model.thinking_escalation_factor}")
     print(f"  max_token_budget:      {settings.model.max_token_budget}")
     print(f"  timeout:               {settings.model.timeout}s")
     print(f"  response_cache:        {settings.model.enable_response_cache}")

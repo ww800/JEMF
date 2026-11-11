@@ -452,6 +452,8 @@ EXP_* 开关（`config/experiment.py`，`.env` 可覆盖）：
 | `LLM_MODEL_NAME` | `qwen2.5-coder:3b` | 模型名称 |
 | `LLM_TEMPERATURE` | `0.2` | 生成温度（论文口径） |
 | `LLM_MAX_TOKENS` | `2048` | 单次最大输出 token |
+| `LLM_THINKING_BUDGET` | `3000` | 推理模型思维链 token 预算（以 `max_completion_tokens` 下发；0=不限制） |
+| `LLM_THINKING_ESCALATION_FACTOR` | `3` | 截断升档系数：输出被截断（finish_reason=length）时预算放大该倍数立即重试一次 |
 | `LLM_MAX_TOKEN_BUDGET` | `8000` | **单方法 Token 预算**（超预算终止迭代） |
 | `LLM_TIMEOUT` | `60` | 请求超时（秒） |
 | `LLM_CALL_DEADLINE` | `300` | 单次调用墙钟上限（秒），超时即中断重试，防止整批挂死 |

@@ -81,20 +81,22 @@ def compute_cache_key(
     model_name: str,
     temperature: float,
     max_tokens: int,
+    thinking_budget: int = 0,
 ) -> str:
     """
-    计算缓存键：sha256(模型名 + 温度 + max_tokens + prompt)。
+    计算缓存键：sha256(模型名 + 温度 + max_tokens + 思维链预算 + prompt)。
 
     参数:
         prompt: 用户提示词
         model_name: 模型名称
         temperature: 生成温度
         max_tokens: 单次最大 token 数
+        thinking_budget: 思维链 token 预算（0 表示不限制）
 
     返回:
         64 位十六进制 sha256 字符串
     """
-    payload = f"{model_name}|{temperature}|{max_tokens}|{prompt}"
+    payload = f"{model_name}|{temperature}|{max_tokens}|{thinking_budget}|{prompt}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -293,6 +295,8 @@ class OpenAICompatibleClient(BaseLLMClient):
         self._timeout: int = timeout or settings.model.timeout
         self._max_retries: int = max_retries
         self._call_deadline: float = settings.model.call_deadline
+        self._thinking_budget: int = settings.model.thinking_budget
+        self._thinking_escalation: int = settings.model.thinking_escalation_factor
         self._keep_alive: str = keep_alive
 
         # 初始化 OpenAI 客户端实例
@@ -347,6 +351,23 @@ class OpenAICompatibleClient(BaseLLMClient):
         messages.append({"role": "user", "content": prompt})
         return messages
 
+    def _completion_token_kwargs(
+        self, tokens: int, thinking_budget: int | None = None,
+    ) -> dict[str, int]:
+        """
+        构造单次调用的输出 token 上限参数。
+
+        - thinking_budget > 0：改用 max_completion_tokens = max_tokens + 预算。
+          Ark 推理模型的思维链计入 completion，max_tokens 只限可见输出、
+          限不住思考；该上限把"思考 + 可见输出"一起约束住。
+        - thinking_budget == 0：保持原 max_tokens 行为（Ollama 等兼容端点）。
+        - thinking_budget 为 None 时使用客户端默认预算；截断升档时传入放大值。
+        """
+        budget = self._thinking_budget if thinking_budget is None else thinking_budget
+        if budget > 0:
+            return {"max_completion_tokens": tokens + budget}
+        return {"max_tokens": tokens}
+
     def generate_text(
         self,
         prompt: str,
@@ -370,6 +391,7 @@ class OpenAICompatibleClient(BaseLLMClient):
             model_name=self._model_name,
             temperature=temp,
             max_tokens=tokens,
+            thinking_budget=self._thinking_budget,
         )
         if self._cache_enabled:
             cached = load_cached_response(cache_key)
@@ -391,6 +413,11 @@ class OpenAICompatibleClient(BaseLLMClient):
         # 循环上限：普通错误 self._max_retries 次，429 限流最多 5 次
         max_attempts = max(self._max_retries, 5)
 
+        # 截断自适应升档：思维链预算被压满导致 finish_reason=length 时，
+        # 按升级系数放大预算立即重试一次，避免修复代码等长输出被截断
+        budget_stage = self._thinking_budget
+        escalated = False
+
         for attempt in range(1, max_attempts + 1):
             try:
                 resp = _call_with_deadline(
@@ -398,13 +425,14 @@ class OpenAICompatibleClient(BaseLLMClient):
                         model=self._model_name,
                         messages=messages,
                         temperature=temp,
-                        max_tokens=tokens,
+                        **self._completion_token_kwargs(tokens, budget_stage),
                     ),
                     self._call_deadline,
                 )
 
                 # 提取生成文本
                 text = resp.choices[0].message.content or ""
+                finish_reason = resp.choices[0].finish_reason or ""
 
                 # 提取 token 消耗（Ollama 部分兼容端点可能不返回 usage，做保护）
                 usage = TokenUsage()
@@ -416,8 +444,24 @@ class OpenAICompatibleClient(BaseLLMClient):
                     )
                 self._accumulate_usage(usage)
 
+                # 输出被截断且还有升档空间：放大思维链预算后立即重试，
+                # 截断的半成品不落缓存、也不返回给调用方
+                if (
+                    finish_reason == "length"
+                    and self._thinking_budget > 0
+                    and not escalated
+                ):
+                    escalated = True
+                    budget_stage = self._thinking_budget * self._thinking_escalation
+                    print(
+                        f"[截断升档] 输出被截断，思维链预算 "
+                        f"{self._thinking_budget} → {budget_stage}，立即重试"
+                    )
+                    continue
+
                 # === 步骤4：原始响应落盘缓存，供断点续跑/重复运行复用 ===
-                if self._cache_enabled:
+                # 仍被截断的响应不缓存，避免坏结果被后续运行反复复用
+                if self._cache_enabled and finish_reason != "length":
                     try:
                         save_cached_response(
                             cache_key,
@@ -435,6 +479,8 @@ class OpenAICompatibleClient(BaseLLMClient):
                     except Exception as e:
                         # 缓存写入失败不影响主流程
                         print(f"[警告] 响应缓存写入失败: {type(e).__name__}: {e}")
+                elif finish_reason == "length":
+                    print("[警告] 升档后输出仍被截断，返回半成品且不缓存")
 
                 return LLMResponse(text=text, token_usage=usage)
 
@@ -514,7 +560,7 @@ class OpenAICompatibleClient(BaseLLMClient):
                 model=self._model_name,
                 messages=messages,
                 temperature=temp,
-                max_tokens=tokens,
+                **self._completion_token_kwargs(tokens),
                 stream=True,
             )
             for chunk in stream:
