@@ -133,7 +133,12 @@ class JointSelector:
 
     参数:
         config: SelectionConfig 或 Settings（传入 Settings 时自动取 .selection）
-        alpha / beta / budget_tokens / max_tests: 显式覆盖配置（便于敏感性实验扫描）
+        alpha / beta / budget_tokens / max_tests / kill_preserving: 显式覆盖配置（便于敏感性实验扫描与“有/无保杀伤”消融）
+
+    说明：
+        kill_preserving=True（默认）时 select() 分两阶段：阶段1 先以纯杀伤贪心覆盖候选池能杀死的
+        全部变异体（不计覆盖、不计 β 惩罚），保证筛选不丢杀手；阶段2 再跑原贪心补覆盖。
+        kill_preserving=False 时完全复现历史单阶段贪心行为。
     """
 
     def __init__(
@@ -144,6 +149,7 @@ class JointSelector:
         beta: Optional[float] = None,
         budget_tokens: Optional[int] = None,
         max_tests: Optional[int] = None,
+        kill_preserving: Optional[bool] = None,
     ) -> None:
         cfg: Any = config if config is not None else get_settings()
         if isinstance(cfg, Settings):
@@ -156,6 +162,76 @@ class JointSelector:
         self.beta: float = float(cfg.beta if beta is None else beta)
         self.budget_tokens: int = int(cfg.budget_tokens if budget_tokens is None else budget_tokens)
         self.max_tests: int = int(cfg.max_tests if max_tests is None else max_tests)
+        self.kill_preserving: bool = bool(
+            cfg.kill_preserving if kill_preserving is None else kill_preserving
+        )
+
+    # --------------------------------------------------------
+    # 内部辅助：两阶段共用的单候选边际评估与步骤记录（保证指标口径一致）
+    # --------------------------------------------------------
+    def _eval_candidate(
+        self,
+        candidate: CandidateTest,
+        current_cov: set[int],
+        current_kill: set[str],
+        L: int,
+        M: int,
+        normalized_costs: Mapping[str, float],
+    ) -> dict[str, Any]:
+        cost = max(0, int(candidate.token_cost))
+        new_cov = len((current_cov | set(candidate.covered_lines)) - current_cov)
+        new_kill = len((current_kill | set(candidate.killed_mutants)) - current_kill)
+        cov_term = (new_cov / L) if L > 0 else 0.0
+        kill_term = (new_kill / M) if M > 0 else 0.0
+        normalized_cost = normalized_costs[candidate.test_id]
+        gain = (
+            self.alpha * cov_term
+            + (1 - self.alpha) * kill_term
+            - self.beta * normalized_cost
+        )
+        if normalized_cost > 0:
+            efficiency = gain / normalized_cost
+        else:
+            efficiency = float("inf") if gain > 0 else float("-inf")
+        return {
+            "candidate": candidate,
+            "cost": cost,
+            "new_cov": new_cov,
+            "new_kill": new_kill,
+            "gain": gain,
+            "normalized_cost": normalized_cost,
+            "efficiency": efficiency,
+        }
+
+    def _record_step(
+        self,
+        result: SelectionResult,
+        selected_len: int,
+        meta: dict[str, Any],
+        objective: float,
+        current_cov: set[int],
+        current_kill: set[str],
+        used_cost: int,
+        L: int,
+        M: int,
+    ) -> None:
+        efficiency = meta["efficiency"]
+        result.steps.append(GreedyStep(
+            step=selected_len,
+            test_id=meta["candidate"].test_id,
+            marginal_gain=round(meta["gain"], 6),
+            normalized_cost=round(meta["normalized_cost"], 6),
+            efficiency=(
+                round(efficiency, 6)
+                if efficiency not in (float("inf"), float("-inf"))
+                else (1e12 if efficiency == float("inf") else -1e12)
+            ),
+            objective_value=round(objective, 6),
+            coverage_rate=round(len(current_cov) / L, 6) if L > 0 else 0.0,
+            kill_rate=round(len(current_kill) / M, 6) if M > 0 else 0.0,
+            cumulative_cost=used_cost,
+            remaining_budget=self.budget_tokens - used_cost,
+        ))
 
     # --------------------------------------------------------
     # 步骤31：贪心筛选
@@ -231,83 +307,97 @@ class JointSelector:
         used_cost = 0
         objective = 0.0
 
-        while remaining:
-            if self.max_tests > 0 and len(selected) >= self.max_tests:
-                result.termination = "max_tests_reached"
-                break
-            budget_left = self.budget_tokens - used_cost
+        # 保杀伤模式（默认开）：阶段1 先以纯杀伤贪心覆盖候选池能杀死的全部变异体，
+        # 保证 kill_rate(选中) >= kill_rate(候选池)，筛选绝不丢杀手；
+        # 阶段2 再跑原贪心（含成本惩罚 + gain<=0 停）补覆盖。
+        # kill_preserving=False 时跳过阶段1，直接进阶段2 = 历史原行为（消融用）。
+        target_kills = set(pool_kill_union)
+        hard_stopped = False
 
-            # 1) 计算每个可行候选的边际收益 g_i 与效率 g_i / c̃_i
-            best: Optional[tuple] = None
-            best_meta: Optional[dict[str, Any]] = None
-            feasible_exists = False
-            for candidate in remaining:
-                cost = max(0, int(candidate.token_cost))
-                if cost > budget_left:
-                    continue
-                feasible_exists = True
+        if self.kill_preserving and target_kills:
+            # ---- 阶段1：必保杀伤（决策口径 = 新杀伤数 → 更低成本 → test_id；不计覆盖、不计 β 惩罚，不因 gain<=0 停）----
+            while current_kill != target_kills and remaining:
+                if self.max_tests > 0 and len(selected) >= self.max_tests:
+                    result.termination = "max_tests_reached"
+                    hard_stopped = True
+                    break
+                budget_left = self.budget_tokens - used_cost
 
-                new_cov = len((current_cov | set(candidate.covered_lines)) - current_cov)
-                new_kill = len((current_kill | set(candidate.killed_mutants)) - current_kill)
-                cov_term = (new_cov / L) if L > 0 else 0.0
-                kill_term = (new_kill / M) if M > 0 else 0.0
-                normalized_cost = normalized_costs[candidate.test_id]
-                gain = (
-                    self.alpha * cov_term
-                    + (1 - self.alpha) * kill_term
-                    - self.beta * normalized_cost
+                best_key: Optional[tuple] = None
+                best_meta: Optional[dict[str, Any]] = None
+                for candidate in remaining:
+                    meta = self._eval_candidate(
+                        candidate, current_cov, current_kill, L, M, normalized_costs
+                    )
+                    if meta["cost"] > budget_left:
+                        continue
+                    if meta["new_kill"] <= 0:
+                        continue  # 阶段1 只挑还能补杀伤的候选
+                    key = (meta["new_kill"], -meta["cost"], _ReverseStr(candidate.test_id))
+                    if best_key is None or key > best_key:
+                        best_key = key
+                        best_meta = meta
+
+                if best_meta is None:
+                    # 没有可负担的新杀手（预算受限或剩余候选已无新杀伤）：结束阶段1，进入阶段2
+                    break
+
+                candidate = best_meta["candidate"]
+                current_cov |= set(candidate.covered_lines)
+                current_kill |= set(candidate.killed_mutants)
+                used_cost += best_meta["cost"]
+                objective += best_meta["gain"]
+                selected.append(candidate)
+                remaining.remove(candidate)
+                self._record_step(
+                    result, len(selected), best_meta, objective,
+                    current_cov, current_kill, used_cost, L, M,
                 )
-                if normalized_cost > 0:
-                    efficiency = gain / normalized_cost
-                else:
-                    efficiency = float("inf") if gain > 0 else float("-inf")
 
-                # 排序键：效率 → 绝对收益 → 更低成本 → 更小 test_id（保证确定性）
-                key = (efficiency, gain, -cost, _ReverseStr(candidate.test_id))
-                if best is None or key > best:
-                    best = key
-                    best_meta = {
-                        "candidate": candidate,
-                        "cost": cost,
-                        "gain": gain,
-                        "normalized_cost": normalized_cost,
-                        "efficiency": efficiency,
-                    }
+        # ---- 阶段2 / 原贪心：补覆盖（kill_preserving 时接在阶段1之后；关闭时即全部选择逻辑）----
+        if not hard_stopped:
+            while remaining:
+                if self.max_tests > 0 and len(selected) >= self.max_tests:
+                    result.termination = "max_tests_reached"
+                    break
+                budget_left = self.budget_tokens - used_cost
 
-            if best_meta is None:
-                result.termination = "budget_exhausted" if not feasible_exists else "no_candidate"
-                break
+                best_key = None
+                best_meta = None
+                feasible_exists = False
+                for candidate in remaining:
+                    meta = self._eval_candidate(
+                        candidate, current_cov, current_kill, L, M, normalized_costs
+                    )
+                    if meta["cost"] > budget_left:
+                        continue
+                    feasible_exists = True
+                    # 排序键：效率 → 绝对收益 → 更低成本 → 更小 test_id（与历史口径一致，保证确定性）
+                    key = (meta["efficiency"], meta["gain"], -meta["cost"], _ReverseStr(candidate.test_id))
+                    if best_key is None or key > best_key:
+                        best_key = key
+                        best_meta = meta
 
-            # 2) 无正收益则停止（Greedy 单调性子集选择的常规终止）
-            if best_meta["gain"] <= 0:
-                result.termination = "no_positive_gain"
-                break
+                if best_meta is None:
+                    result.termination = "budget_exhausted" if not feasible_exists else "no_candidate"
+                    break
 
-            # 3) 选入并更新并集、成本与目标值
-            candidate: CandidateTest = best_meta["candidate"]
-            current_cov |= set(candidate.covered_lines)
-            current_kill |= set(candidate.killed_mutants)
-            used_cost += best_meta["cost"]
-            objective += best_meta["gain"]
-            selected.append(candidate)
-            remaining.remove(candidate)
+                # 无正收益则停止（Greedy 单调性子集选择的常规终止）
+                if best_meta["gain"] <= 0:
+                    result.termination = "no_positive_gain"
+                    break
 
-            result.steps.append(GreedyStep(
-                step=len(selected),
-                test_id=candidate.test_id,
-                marginal_gain=round(best_meta["gain"], 6),
-                normalized_cost=round(best_meta["normalized_cost"], 6),
-                efficiency=(
-                    round(best_meta["efficiency"], 6)
-                    if best_meta["efficiency"] not in (float("inf"), float("-inf"))
-                    else (1e12 if best_meta["efficiency"] == float("inf") else -1e12)
-                ),
-                objective_value=round(objective, 6),
-                coverage_rate=round(len(current_cov) / L, 6) if L > 0 else 0.0,
-                kill_rate=round(len(current_kill) / M, 6) if M > 0 else 0.0,
-                cumulative_cost=used_cost,
-                remaining_budget=self.budget_tokens - used_cost,
-            ))
+                candidate = best_meta["candidate"]
+                current_cov |= set(candidate.covered_lines)
+                current_kill |= set(candidate.killed_mutants)
+                used_cost += best_meta["cost"]
+                objective += best_meta["gain"]
+                selected.append(candidate)
+                remaining.remove(candidate)
+                self._record_step(
+                    result, len(selected), best_meta, objective,
+                    current_cov, current_kill, used_cost, L, M,
+                )
 
         if not result.termination:
             result.termination = "all_selected" if not remaining else "budget_exhausted"

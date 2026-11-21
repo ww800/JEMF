@@ -59,3 +59,9 @@ llm_test_gen/wb_llm_proxy/proxy.pid
 llm_test_gen/wb_llm_proxy/pw.local.txt
 llm_test_gen/wb_llm_proxy/wb_session_storage.json
 llm_test_gen/wb_llm_proxy/signin.js
+
+# Trae 本地工作态目录（memory / 归档文档），不入库
+llm_test_gen/.workbuddy/
+
+# Trae 积分桥接代理（临时实验，含解密 token，已废弃）
+llm_test_gen/trae_llm_proxy/

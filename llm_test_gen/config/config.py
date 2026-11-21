@@ -290,6 +290,10 @@ class SelectionConfig(BaseModel):
         gt=0,
         description="最终用例数上限（贪心终止条件之一）",
     )
+    kill_preserving: bool = Field(
+        default=True,
+        description="保杀伤模式：先覆盖候选池能杀死的全部变异体再压覆盖，避免筛选拉低 MS（B8 默认开；关=原贪心，用于‘有/无保杀伤’消融）",
+    )
 
 
 # ============================================================
@@ -390,6 +394,7 @@ def get_settings() -> Settings:
             beta=_env_float("SELECT_BETA", JOINT_SELECTION_BETA),
             budget_tokens=_env_int("SELECT_BUDGET_TOKENS", MAX_TOKEN_BUDGET),
             max_tests=_env_int("SELECT_MAX_TESTS", JOINT_SELECTION_MAX_TESTS),
+            kill_preserving=_env_bool("SELECT_KILL_PRESERVING", True),
         ),
         path=PathConfig(
             logs_dir=_env_path("LOG_DIR", LOGS_DIR),
@@ -500,6 +505,7 @@ def print_config() -> None:
     print(f"  beta:                  {settings.selection.beta}")
     print(f"  budget_tokens:         {settings.selection.budget_tokens}")
     print(f"  max_tests:             {settings.selection.max_tests}")
+    print(f"  kill_preserving:       {settings.selection.kill_preserving}")
 
     print("\n[路径配置]")
     print(f"  project_root:          {settings.path.project_root}")

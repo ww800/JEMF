@@ -953,6 +953,18 @@ class MutationTester:
         except (SyntaxError, OSError):
             target_roots = set()
 
+        # 收集通过「模块名.被测符号」访问的模块前缀（如 plain `import pyparsing`
+        # 后写 pyparsing.CloseMatch(...)）。这类无根别名的 plain import 若不重绑定，
+        # 调用会指向真实模块而非变异副本 → 变异体永远存活、MS 恒为 0。
+        # 与覆盖率侧 plain_import_aliases 同口径修正。仅在有「被测符号属性访问」
+        # 证据时才重绑定，避免误伤 pytest/os 等无关模块。
+        attr_prefixes: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in mutant_names:
+                val = node.value
+                if isinstance(val, ast.Name):
+                    attr_prefixes.add(val.id)
+
         rebind: list[str] = []
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module and not node.level:
@@ -965,12 +977,16 @@ class MutationTester:
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     root = alias.name.split(".")[0]
-                    if (
-                        alias.asname
-                        and root in target_roots
-                        and root not in sys.stdlib_module_names
-                    ):
-                        rebind.append(f"globals()[{alias.asname!r}] = _jemf_mutant")
+                    if root in sys.stdlib_module_names:
+                        continue
+                    if alias.asname:
+                        # import X as alias：X 是被测模块的依赖根（target_roots 启发式）
+                        if root in target_roots:
+                            rebind.append(f"globals()[{alias.asname!r}] = _jemf_mutant")
+                    else:
+                        # plain import X：仅当测试通过 X.被测符号 访问时才重绑定
+                        if root in attr_prefixes:
+                            rebind.append(f"globals()[{root!r}] = _jemf_mutant")
 
         prefix: list[str] = [f"import {target_name} as _jemf_mutant"]
         if named_funcs:
