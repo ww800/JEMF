@@ -230,7 +230,7 @@ curl -s -m 5 http://127.0.0.1:8756/v1/models -H "Authorization: Bearer workbuddy
 
 ### H.2 不一致 / 缺口（按严重度排）
 
-1. **基座模型对不上（最严重）**：论文 3.5 写"豆包 doubao-seed-evolving，火山方舟接口"；实际所有实验跑的是 **minimax-m3.1-flash（WorkBuddy 积分通道）**。二选一：① 论文改写"实验在 minimax-m3.1-flash 上完成"（并把 3.5 的接口描述改掉）；② 正式数据换豆包重跑。**这条必须你定，因为它决定已跑数据算不算数。**
+1. **基座模型对不上（最严重）——✅ 2026-11-21 已解决**：已选方案①，论文 3.5/表 3/附录、README、各 md 全部改写为 **MiniMax-M3.1-Flash（WorkBuddy 积分通道本地代理，OpenAI 兼容协议，low 档）**，已跑数据全部作数。早期"豆包/火山方舟"为历史口径，非论文数据。（当时原文：论文 3.5 写"豆包 doubao-seed-evolving，火山方舟接口"；实际所有实验跑的是 minimax-m3.1-flash。）
 2. **样本量差两个数量级**：论文 120 方法 × 8 配置 × 3 轮；现状 3 个复杂样本 × 10 配置 × 4 种子。全量是 120×8×3 ≈ 2880 次任务（不含消融），按现速度（每任务 1–3 分钟、并发 10）约 8–15 小时，且必须先把"卡住自动过"做牢。
 3. **统计检验：代码已有且已验证，缺的是样本量**（2026-11-17 22:30 修正此前误判）
    - 脚本存在：`scripts/statistical_tests.py`，实现了配对 Wilcoxon 符号秩（双侧）、Cliff's δ、Holm-Bonferroni 校正，α 取自 `config.experiment`，直接输出 `outputs/reports/significance.csv`。
@@ -246,10 +246,12 @@ curl -s -m 5 http://127.0.0.1:8756/v1/models -H "Authorization: Bearer workbuddy
 
 1. 超时自动 dump 堆栈（对应"卡住必须知道原因"）；
 2. 统计检验：**不用写代码**，`scripts/statistical_tests.py` 已可用；扩到 n≥5 样本后直接跑 `python -m scripts.statistical_tests` 即可出 `significance.csv`；
-3. 你定模型（豆包 vs minimax）→ 决定数据是否需要重跑；
-4. 全量跑批（120×8×3，分夜跑，靠 `.done` 续跑）。
+3. ~~你定模型（豆包 vs minimax）~~ → ✅ 已定为 minimax-m3.1-flash，数据作数（2026-11-21）；
+4. 全量跑批（120×8×3，分夜跑，靠 `.done` 续跑）——**前置：先完成 B 类创新点取舍讨论，再上服务器全量**。中期 432 已完成，权威数据 `outputs/reports/rerun_1121_detail_check.csv`。
 
 ## I. 明日开场（新对话第一句，直接复制）
+
+> **⚠ 本节为 2026-11-17 历史引导词，其中"定模型"一项已于 2026-11-21 解决（定为 minimax-m3.1-flash）；当前进度见 `.workbuddy/memory/2026-11-21.md`，勿按本节从零重来。**
 
 > 接着 2026-11-17 的活继续。先读 `test-generator/llm_test_gen/HANDOFF.md` 的「2026-11-17 晚 交接补充」A–K 节（K 节是中等规模跑批方案）。
 > 今天按这个顺序：① 给超时路径加自动堆栈 dump（对应"卡住必须知道原因且根因不在本项目代码"）；② 用 `--per-level 5 --seed 42` 跑一轮中等规模（15 样本 × 10 配置），验收稳定性：0 卡死、断点幂等、失败都有 fail_reason；③ 稳定后再扩到 `--per-level 8` 并补种子；④ 定基座模型（论文写豆包 doubao-seed-evolving，实际跑的是 minimax-m3.1-flash，这条决定已跑数据算不算数）。

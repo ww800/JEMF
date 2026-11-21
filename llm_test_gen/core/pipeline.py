@@ -1080,19 +1080,44 @@ class Pipeline:
         )
         final_score = self._score(final_metrics)
 
-        # 与精化路径（_run_refinement 末尾 651-655 行）对称：筛选只有带来净提升
-        # 才替换最优解，否则保留筛选前测试集。避免候选单函数评估失准 / 贪心误选
-        # 把原本更优的完整测试集砍废（筛选前 score 更高时不得被覆盖）。
-        if self._best_metrics is None or final_score > self._best_score + 1e-9:
+        # 采纳门：有效性不劣即采纳。
+        # 原逻辑要求严格变好（> best + 1e-9），把「score 打平但用例大幅精简」
+        # 的成果全部否决——实测 83 次筛选中 66 次（79.5%）打平却被拒，
+        # 联合筛选因此形同空转。打平本身就是净收益：SC/BC/ER/MS 不变，
+        # 用例数与 token 下降，正是 2.5 节承诺的「不牺牲有效性压缩成本」。
+        # 两道保护：score 不得下降（避免贪心误选砍废有效测试集）、
+        # HR 不得升高（守住幻觉过滤这一核心结论）。
+        old_score = self._best_score
+        old_metrics = self._best_metrics
+        tie_eps = 1e-9
+        if old_metrics is None:
+            no_worse = True
+        else:
+            old_hr = float(old_metrics.get("hallucination_rate", 0.0))
+            new_hr = float(final_metrics.get("hallucination_rate", 0.0))
+            no_worse = (
+                final_score >= old_score - tie_eps
+                and new_hr <= old_hr + tie_eps
+            )
+        if no_worse:
             # 统一走 _consider_best：它同时维护 _has_tests，避免筛选轮成为唯一
             # 成功轮时 _has_tests 仍为 False，被收尾误判为 no_test_executed
             self._consider_best(selected_code, final_outcome, final_metrics)
             accepted = True
+            if old_metrics is not None and abs(final_score - old_score) <= tie_eps:
+                logger.info(
+                    "联合筛选打平采纳（用例精简）: %s / %s (score=%.4f, before_units=%d, after_units=%d, hr=%.4f)",
+                    self.config_name, self.sample.sample_id, final_score,
+                    len(units), len(selected_units),
+                    float(final_metrics.get("hallucination_rate", 0.0)),
+                )
         else:
             accepted = False
             logger.info(
-                "联合筛选未提升，保留筛选前测试集: %s / %s (before=%.4f, after=%.4f)",
-                self.config_name, self.sample.sample_id, self._best_score, final_score,
+                "联合筛选未提升，保留筛选前测试集: %s / %s (before=%.4f, after=%.4f, before_hr=%.4f, after_hr=%.4f)",
+                self.config_name, self.sample.sample_id, old_score, final_score,
+                float(old_metrics.get("hallucination_rate", 0.0)),
+                float(final_metrics.get("hallucination_rate", 0.0)),
             )
 
         self._record_round(
