@@ -1,3 +1,11 @@
+import platform as _platform
+
+# Windows 兜底：Python 3.13 的 platform.system()/uname() 走 WMI 查询，
+# WMI 服务响应缓慢/挂起时会阻塞整个导入链（如 aiohttp 导入阶段）。
+# 置空 _wmi 使其退回注册表/_syscmd_ver 路径；非 Windows 无此属性，无操作。
+if hasattr(_platform, "_wmi"):
+    _platform._wmi = None
+
 """
 配置层
 =====================================

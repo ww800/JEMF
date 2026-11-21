@@ -109,7 +109,9 @@ class ManualTestLoader:
             return ManualTestResult(
                 status="failed", fail_reason="manual_test_empty", path=str(path)
             )
-        if not re.search(r"^\s*(async\s+)?def\s+test_", code, flags=re.MULTILINE):
+        # 上游命名习惯不统一：pytest 风格 test_xxx、unittest 驼峰 testXxx 都要认，
+        # 否则 pyparsing 这类项目会被误判为"没有测试函数"
+        if not re.search(r"^\s*(async\s+)?def\s+test\w*\s*\(", code, flags=re.MULTILINE):
             return ManualTestResult(
                 status="failed",
                 fail_reason="manual_test_no_test_functions",

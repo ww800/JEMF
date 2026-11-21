@@ -22,8 +22,10 @@ import ast
 import logging
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 try:
@@ -32,6 +34,10 @@ except ImportError:
     _coverage_mod = None  # 未安装时延迟报错（analyze() 调用时抛 ImportError）
 
 from config.template_config import get_template_config
+from core.code_sanitize import import_roots as _import_roots
+from core.code_sanitize import plain_import_aliases as _plain_import_aliases
+from core.code_sanitize import split_future_imports as _split_future_imports
+from core.subprocess_tree import run_capture as _run_capture
 from models.context import BranchInfo
 from models.result import (
     BranchCoverageInfo,
@@ -44,6 +50,15 @@ from modules.error_parser import ErrorParser
 from modules.feedback_builder import FeedbackBuilder
 
 logger = logging.getLogger(__name__)
+
+# 覆盖率执行超时（秒）。生成的测试可能死循环（如 pyparsing 的 indentedBlock
+# 在异常 indent 栈上无限回溯），同进程 pytest 一旦卡住会拖死整批实验，
+# 因此统一放到子进程里跑并硬性超时。
+COVERAGE_TIMEOUT_SECONDS = int(os.environ.get("JEMF_COVERAGE_TIMEOUT", "180"))
+
+
+class CoverageTimeoutError(RuntimeError):
+    """覆盖率执行超时（生成的测试死循环/阻塞）"""
 
 
 class ExecutionFeedbackGenerator:
@@ -357,34 +372,35 @@ def executable_line_numbers(
     return valid
 
 
-def _import_roots(code: str) -> set[str]:
-    """返回代码顶层 import 的模块根名（如 more_itertools）"""
-    try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        return set()
-    roots: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            roots.update(alias.name.split(".")[0] for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            roots.add(node.module.split(".")[0])
-    return roots
+def _strip_real_module_target_imports(
+    test_code: str, defined: set[str], target_name: str
+) -> str:
+    """
+    剥离生成测试代码里"从真实项目模块 import 被测符号"的语句。
+
+    实现统一收敛到 core.code_sanitize，避免执行器/覆盖率分析器/变异测试
+    三处逻辑漂移（详见该模块文档）。
+    """
+    from core.code_sanitize import strip_real_module_target_imports
+
+    return strip_real_module_target_imports(test_code, defined, target_name)
 
 
-def _plain_import_aliases(code: str) -> dict[str, str]:
-    """收集 `import X as alias` 的 alias → 模块名映射"""
-    try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        return {}
-    aliases: dict[str, str] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.asname:
-                    aliases[alias.asname] = alias.name
-    return aliases
+# coverage.py 依赖进程全局 sys.settrace 与共享数据文件，且 analyze 内部会 os.chdir；
+# 多线程并发调用会让 tracer / 数据文件 / cwd 互相踩踏（实测 SC/BC 变 0）。
+# 用类级锁串行化整个覆盖率采集；LLM 调用仍在线程池并发，不受影响。
+_COVERAGE_LOCK = threading.RLock()
+
+
+def _serialized_coverage(func):
+    from functools import wraps
+
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        with _COVERAGE_LOCK:
+            return func(*args, **kwargs)
+
+    return wrapper
 
 
 class CoverageAnalyzer:
@@ -436,6 +452,7 @@ class CoverageAnalyzer:
     # --------------------------------------------------------
     # 主入口
     # --------------------------------------------------------
+    @_serialized_coverage
     def analyze(
         self,
         target_code: str,
@@ -550,6 +567,11 @@ class CoverageAnalyzer:
             # 是内置函数，测试文件内的辅助函数也不在目标模块里，导入会直接 ImportError。
             defined = _module_level_names(target_file)
             named_funcs = sorted(called_funcs & defined)
+            # 关键：剥离生成代码里"从真实项目模块 import 被测符号"的语句。
+            # 插桩后被测代码改名成 target_xxx 存于临时目录，真实子模块路径不存在，
+            # 这类 import 会在 pytest 收集阶段 ImportError → collection_error。
+            # 被测符号由下面的 from target import ... 统一提供，无需真实模块 import。
+            test_code = _strip_real_module_target_imports(test_code, defined, target_name)
             # 同时 import *：被测模块的模块级符号（如 sqlparse / T / recurse）
             # 常被生成用例直接引用，仅按调用名导入会导致 NameError
             import_line = f"from {target_name} import *  # noqa: F401,F403"
@@ -559,26 +581,52 @@ class CoverageAnalyzer:
                 )
             # 测试里若再次 import 真实模块（如 from more_itertools import unique），
             # 会把被测副本覆盖成原实现，覆盖率就只统计到 import 行。
-            # 在测试代码末尾把被测符号与模块别名重新绑定回被测副本。
+            # 在测试代码末尾把被测符号重新绑定回被测副本。
+            # 注意：不能把 `import pyparsing as pp` 整个别名重绑成被测副本——
+            # 被测文件通常是包内单个子模块（pyparsing/results.py），重绑后
+            # pp.Word / ppc.alphanums 之类全部消失，人工测试（B4）会直接
+            # AttributeError。正确做法是保留包本体，只把目标符号逐个指向副本：
+            # 既让覆盖率落在插桩副本上，又不破坏包的其余能力。
             restore = [f"import {target_name} as _jemf_cov_target"]
             for name in sorted(defined):
                 restore.append(f"{name} = _jemf_cov_target.{name}")
             try:
                 target_source = Path(target_file).read_text(encoding="utf-8")
-                roots = _import_roots(target_source)
-                for alias, module in _plain_import_aliases(test_code).items():
+                roots = _import_roots(target_source) | _import_roots(test_code)
+                # 被测文件所在包的根名（pyparsing/helpers.py → pyparsing）：
+                # 目标模块内部多用相对 import，_import_roots 看不到，必须补上，
+                # 否则测试里的 `import pyparsing` 永远匹配不到、覆盖率恒为 0。
+                pkg_root = Path(target_file).parent.name
+                if pkg_root and pkg_root not in ("src", "lib", ""):
+                    roots.add(pkg_root)
+                names_repr = ", ".join(repr(n) for n in sorted(defined))
+                for idx, (alias, module) in enumerate(_plain_import_aliases(test_code).items()):
                     if (
                         module.split(".")[0] in roots
                         and module.split(".")[0] not in sys.stdlib_module_names
                         and alias != "pytest"
                     ):
-                        restore.append(f"{alias} = _jemf_cov_target")
+                        var = f"_jemf_mod_{idx}"
+                        restore.extend(
+                            [
+                                f"{var} = __import__('sys').modules.get({module!r})",
+                                f"if {var} is not None:",
+                                f"    for _jemf_n in ({names_repr},):",
+                                f"        if hasattr(_jemf_cov_target, _jemf_n):",
+                                f"            setattr({var}, _jemf_n, getattr(_jemf_cov_target, _jemf_n))",
+                            ]
+                        )
             except OSError:
                 pass
+            # future import 必须位于文件最前：注入的 import_line 会在正文之前，
+            # 生成用例若自带 `from __future__ import annotations` 就会 SyntaxError
+            futures, body_code = _split_future_imports(test_code)
+            prefix = ("\n".join(futures) + "\n") if futures else ""
             return (
-                import_line
+                prefix
+                + import_line
                 + "\n"
-                + test_code
+                + body_code
                 + "\n\n\n"
                 + "\n".join(restore)
             )
@@ -615,21 +663,43 @@ class CoverageAnalyzer:
         os.chdir(tmp_dir)
 
         try:
-            # 1. coverage API 方式：同进程 start → pytest.main() → stop/save
-            cov = _coverage_mod.Coverage(source=[tmp_dir])
-            cov.erase()
-            cov.start()
+            # 1. 子进程跑 pytest + coverage：
+            #    同进程 pytest.main() 无法中断（生成的用例可能死循环或等输入），
+            #    一个卡住的用例会把整批实验永久挂死，必须放到子进程里硬超时。
+            cov_file = os.path.join(tmp_dir, ".coverage_jemf")
+            cmd = [
+                sys.executable,
+                "-m",
+                "coverage",
+                "run",
+                f"--source={tmp_dir}",
+                f"--data-file={cov_file}",
+                "-m",
+                "pytest",
+                "-q",
+                "--tb=no",
+                "--no-header",
+                "-p",
+                "no:warnings",
+                "-p",
+                "no:cacheprovider",
+                test_file,
+            ]
+            try:
+                _run_capture(
+                    cmd, cwd=tmp_dir, timeout=COVERAGE_TIMEOUT_SECONDS, label="coverage"
+                )
+            except subprocess.TimeoutExpired as exc:
+                evidence = getattr(exc, "evidence_path", None)
+                raise CoverageTimeoutError(
+                    f"coverage_timeout: 单次覆盖率执行超过 {COVERAGE_TIMEOUT_SECONDS}s"
+                    f"（测试可能死循环），已终止子进程树"
+                    + (f"；堆栈证据: {evidence}" if evidence else "")
+                ) from exc
 
-            import pytest
-
-            pytest.main(
-                ["-q", "--tb=no", "--no-header", "-p", "no:warnings", test_file]
-            )
-
-            cov.stop()
-            cov.save()
-
-            # 2. 读取 coverage 数据
+            # 2. 读取 coverage 数据（必须 load() 才会从磁盘读入）
+            cov = _coverage_mod.Coverage(data_file=cov_file)
+            cov.load()
             data = cov.get_data()
 
             # 动态获取被测模块名（每次 analyze() 都用唯一文件名）

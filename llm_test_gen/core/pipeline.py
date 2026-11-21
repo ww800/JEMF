@@ -31,6 +31,7 @@ from config.profiles import ProfileConfig, get_profile
 from core.metrics import EvalOutcome, MetricEvaluator, generate_mutants, valid_line_numbers
 from core.recorder import Recorder
 from core.router import Router, RoutingDecision
+from core.stack_dump import clear_context, set_context
 from models.context import FunctionContext
 from models.record import RoundRecord, RunRecord, SampleRecord
 from models.result import MutationInfo
@@ -219,6 +220,11 @@ class Pipeline:
         self._budget_exhausted = False
         self._last_filter_result: Optional[FilterResult] = None
         self._filter_emptied = False
+        # 过滤清空重生：暂存被硬剔除的原始代码与剔除原因（初始生成阶段）。
+        # 重生只做一次，避免"生成—全剔—重生"无限空转；详见 _revive_after_empty_filter。
+        self._empty_filter_source: str = ""
+        self._empty_filter_reason: str = ""
+        self._revive_attempted = False
         self._started_at = datetime.now().isoformat(timespec="seconds")
         self._last_fail_reason: Optional[str] = None
 
@@ -251,12 +257,20 @@ class Pipeline:
         started = time.time()
         self._llm_begin()
         self._save_state(STAGE_INIT, status="running")
+        # 绑定线程级诊断上下文：超时取证时能回答"这次超时属于哪个样本"
+        set_context(
+            sample_id=self.sample.sample_id,
+            config=self.config_name,
+            run_id=self.run_id,
+        )
 
         try:
             result = self._run_body(initial_test_code)
         except Exception as exc:  # noqa: BLE001 - 单样本异常不得中断整批实验
             logger.exception("样本流程异常 %s / %s: %s", self.sample.sample_id, self.config_name, exc)
             result = self._build_failure_result(exc)
+        finally:
+            clear_context()
 
         result.token_usage = self._llm_end()
         result.elapsed_seconds = round(time.time() - started, 3)
@@ -306,6 +320,13 @@ class Pipeline:
         self._stage(STAGE_FILTER)
         code, filter_result = self._apply_filter(code, stage="initial")
 
+        # ---- 过滤清空重生：初始生成被整组硬剔除（如语法错误）时，给一次
+        #      带反馈的重新生成机会，避免全量实验因单笔 LLM 的格式笔误随机减员。
+        #      重生走执行反馈通道口径（修复语法/导入类失败），计入轮次与 token。 ----
+        if self._filter_emptied and not code.strip():
+            code, filter_result = self._revive_after_empty_filter(code, filter_result)
+            self._filter_emptied = not bool(code.strip())
+
         # ---- 步骤 33-3 / 33-4：执行验证 + 错误诊断 ----
         self._stage(STAGE_EXECUTE)
         outcome = self._evaluate(code)
@@ -318,7 +339,7 @@ class Pipeline:
             status = "success" if outcome.metrics.get("passed") else "failed"
             reason = None if outcome.metrics.get("passed") else self._first_error_code(outcome)
             self._record_round(
-                round_index=1,
+                round_index=len(self._rounds) + 1,
                 code=code,
                 metrics=metrics,
                 channel=self.profile.channel_label,
@@ -355,6 +376,7 @@ class Pipeline:
                 self._best_outcome = final_outcome
                 self._best_metrics = metrics
                 self._best_score = self._score(metrics)
+                self._has_tests = self._has_tests or self._executed_tests(metrics) > 0
 
         # ---- 步骤 33-8：联合筛选 ----
         self._stage(STAGE_SELECT)
@@ -504,12 +526,15 @@ class Pipeline:
         """
         mode = self.profile.mode
         max_rounds = self._max_rounds(mode)
+        # 过滤清空重生会先占一个 round1（channel=execution）；精化轮次从其后顺延，
+        # 避免两条 round1 撞号。未重生时偏移为 0，行为与修改前完全一致。
+        round_offset = len(self._rounds)
         outcome = initial_outcome
         evaluated_code = code
         no_improve = 0
         refined_last = False
 
-        for round_index in range(1, max_rounds + 1):
+        for round_index in range(1 + round_offset, max_rounds + 1 + round_offset):
             if round_index > 1:
                 evaluated_code = code
                 outcome = self._evaluate(code)
@@ -526,6 +551,29 @@ class Pipeline:
                 no_improve += 1
 
             self._has_tests = self._has_tests or self._executed_tests(metrics) > 0
+
+            # ---- 满分提前终止（2026-11-18，patience 闸门的第一层）----
+            # SC/BC/ER/MS 全为 1 时已无任何改进空间。旧逻辑仍按路由继续走，
+            # 而 R4→execution 兜底（bug #23 修复）会让"指标满分但个别用例失败"
+            # 的样本继续烧 LLM 轮次（实测 B8 单样本 40k token、指标零提升）。
+            # 满分即收敛，直接终止，与路由决策无关。
+            _weight_sum = sum((self.profile.score_weights or {}).values())
+            if _weight_sum > 0 and score >= _weight_sum - 1e-9:
+                logger.info(
+                    "满分提前终止 %s / %s（score=%.4f 已达上限，不再精化）",
+                    self.sample.sample_id, self.config_name, score,
+                )
+                _passed = bool(metrics.get("passed"))
+                _reason = None if _passed else self._first_error_code(outcome)
+                self._record_round(
+                    round_index, code, metrics, "none",
+                    "success" if _passed else "failed", _reason, None,
+                    token_cost=self._carry_tokens,
+                )
+                self._carry_tokens = 0
+                self._last_fail_reason = _reason
+                refined_last = False
+                break
 
             # ---- 路由 / 通道决策 ----
             decision = self._make_decision(outcome)
@@ -631,6 +679,16 @@ class Pipeline:
                     len(new_code),
                 )
             new_code, _ = self._apply_filter(new_code, stage=f"refine_r{round_index}")
+            if not new_code.strip():
+                # 精化轮被 H1/H4 硬过滤清空：绝不能把已有测试集置空，
+                # 否则后续轮次在空代码上继续"精化"、最终指标归零（实测 B8 出现）。
+                # 保留上一版测试集，本轮按无提升处理。
+                logger.warning(
+                    "%s 精化第%d轮过滤后无保留用例，保留上一版测试集",
+                    self.sample.sample_id,
+                    round_index,
+                )
+                new_code = code
 
             # 本轮动作成功，记录本轮（含本轮实际消耗的 token）
             self._record_round(
@@ -668,9 +726,10 @@ class Pipeline:
         )
         self._route_decisions.append(decision.model_dump())
         logger.info(
-            "路由决策 config=%s sample=%s rule=%s route=%s resolution=%s alive=%s",
+            "路由决策 config=%s sample=%s rule=%s route=%s resolution=%s alive=%s passed=%s codes=%s",
             self.config_name, self.sample.sample_id, decision.rule, decision.route,
-            decision.resolution, decision.alive_mutants,
+            decision.resolution, decision.alive_mutants, decision.tests_passed,
+            decision.error_codes,
         )
         return decision
 
@@ -824,6 +883,13 @@ class Pipeline:
             # 不得回退执行已被过滤器判定为幻觉的代码（步骤 29 H1/H4 硬剔除）
             kept = ""
             self._filter_emptied = True
+            # 暂存原始代码与剔除原因，供初始生成阶段的一次重生使用。
+            # 注意：这里存的是"被硬剔除的代码"，重生时不直接执行它，而是把剔除
+            # 原因作为反馈喂给 LLM 重新生成，仍遵守 H1/H4 硬剔除口径。
+            if stage == "initial":
+                self._empty_filter_source = code
+                reasons = [item.reason for item in result.removed if item.reason]
+                self._empty_filter_reason = "；".join(reasons[:5]) or "全部用例被硬剔除"
             logger.warning(
                 "%s 过滤后无保留用例（H1/H4 硬剔除生效），按无测试处理", stage
             )
@@ -833,6 +899,104 @@ class Pipeline:
             "flagged": len(result.flagged),
         })
         return kept, result
+
+    def _revive_after_empty_filter(
+        self,
+        code: str,
+        filter_result: Optional[FilterResult],
+    ) -> tuple[str, Optional[FilterResult]]:
+        """
+        初始生成被过滤器整组硬剔除时的一次重生。
+
+        背景：LLM 偶发单笔格式笔误（如 parametrize 列表里少一个引号）会导致整段
+        测试 AST 解析失败，过滤器按 parse_error 把全部用例硬剔除。若直接判 failed，
+        全量 120 样本会因这种随机笔误减员，与实验的可复现性目标冲突。
+
+        口径约束（与论文一致）：
+        - 不直接执行被剔除的代码（仍遵守 H1/H4 硬剔除）；
+        - 重生走"执行反馈通道"口径：把剔除原因当作语法/导入类错误反馈给 LLM 修复，
+          这正是论文"语法类失败路由至执行反馈通道"的设定；
+        - 最多重生一次，计入轮次（channel=execution）与 token，受预算护栏约束。
+
+        返回:
+            (重生后的代码, 重生代码的过滤结果)；任一环节失败则返回 ("", 原结果)，
+            交由后续流程按"无测试"处理。
+        """
+        if self._revive_attempted or self.profile.source != "llm" or self.llm is None:
+            return code, filter_result
+        if self._budget_exhausted_now():
+            self._budget_exhausted = True
+            return code, filter_result
+        self._revive_attempted = True
+
+        source = self._empty_filter_source.strip()
+        if not source:
+            return code, filter_result
+
+        reason = self._empty_filter_reason or "全部用例被硬剔除"
+        prompt = (
+            f"{self.profile.execution_fallback_prompt}\n\n"
+            f"{self.prompt_builder.build_code_section(self.target_code)}\n\n"
+            "上一轮生成的测试代码被静态校验整组剔除，原因如下：\n"
+            f"{reason}\n\n"
+            "请修正上述问题后重新生成完整测试代码。特别注意：\n"
+            "- 保证代码语法正确（字符串引号成对、括号匹配、缩进一致）；\n"
+            "- 仅 import 被测方法实际依赖或标准库/已安装依赖中真实存在的符号；\n"
+            "- 测试体必须调用被测方法，并对调用后的结果或状态做有效断言。\n\n"
+            "上一轮被剔除的代码（供定位问题，勿直接照抄其中的错误）：\n"
+            f"```python\n{source}\n```"
+        )
+
+        self._stage(f"{STAGE_FILTER}:revive", extra={"reason": reason[:200]})
+        tokens_before = self._used_tokens()
+        try:
+            response, raw_path = self._call_llm(prompt, round_index=1, channel="execution")
+            delta = self._used_tokens() - tokens_before
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("过滤清空重生 LLM 调用失败 %s: %s", self.sample.sample_id, exc)
+            self._record_round(
+                round_index=1, code="", metrics=self._zero_metrics(),
+                channel="execution", status="failed",
+                fail_reason=f"revive_llm_error: {type(exc).__name__}", decision=None,
+                token_cost=self._carry_tokens + max(0, self._used_tokens() - tokens_before),
+            )
+            self._carry_tokens = 0
+            return "", filter_result
+
+        new_code = extract_code_block(response.text)
+        if not new_code.strip():
+            self._record_round(
+                round_index=1, code="", metrics=self._zero_metrics(),
+                channel="execution", status="failed", fail_reason="revive_empty_response",
+                decision=None, token_cost=self._carry_tokens + delta,
+                raw_response_path=raw_path,
+            )
+            self._carry_tokens = 0
+            return "", filter_result
+
+        # 重生代码仍需通过同一套 H1/H4 硬过滤，不允许"跳过过滤直接放行"
+        new_code = self._strip_target_redefinition(new_code)
+        revived_code, revived_result = self._apply_filter(new_code, stage="revive")
+        self._stage(f"{STAGE_FILTER}:revived", extra={
+            "kept": len(revived_result.kept_tests) if revived_result else 0,
+            "removed": len(revived_result.removed) if revived_result else 0,
+        })
+        self._record_round(
+            round_index=1, code=revived_code, metrics=self._zero_metrics(),
+            channel="execution",
+            status="success" if revived_code.strip() else "failed",
+            fail_reason=None if revived_code.strip() else "revive_filter_emptied",
+            decision=None, token_cost=self._carry_tokens + delta,
+            raw_response_path=raw_path,
+        )
+        self._carry_tokens = 0
+        logger.info(
+            "过滤清空重生 %s/%s: 原剔除=%s, 重生保留=%s 条",
+            self.config_name, self.sample.sample_id,
+            len(filter_result.removed) if filter_result else "?",
+            len(revived_result.kept_tests) if revived_result else 0,
+        )
+        return revived_code, revived_result
 
     def _remember_flagged(self, result: Optional[FilterResult]) -> None:
         """累计 H2 待补强标记，供变异精化复用"""
@@ -914,10 +1078,23 @@ class Pipeline:
         final_metrics = self._metric_with_hr(
             final_outcome, self._measure_hallucination(selected_code)
         )
-        self._best_code = selected_code
-        self._best_outcome = final_outcome
-        self._best_metrics = final_metrics
-        self._best_score = self._score(final_metrics)
+        final_score = self._score(final_metrics)
+
+        # 与精化路径（_run_refinement 末尾 651-655 行）对称：筛选只有带来净提升
+        # 才替换最优解，否则保留筛选前测试集。避免候选单函数评估失准 / 贪心误选
+        # 把原本更优的完整测试集砍废（筛选前 score 更高时不得被覆盖）。
+        if self._best_metrics is None or final_score > self._best_score + 1e-9:
+            # 统一走 _consider_best：它同时维护 _has_tests，避免筛选轮成为唯一
+            # 成功轮时 _has_tests 仍为 False，被收尾误判为 no_test_executed
+            self._consider_best(selected_code, final_outcome, final_metrics)
+            accepted = True
+        else:
+            accepted = False
+            logger.info(
+                "联合筛选未提升，保留筛选前测试集: %s / %s (before=%.4f, after=%.4f)",
+                self.config_name, self.sample.sample_id, self._best_score, final_score,
+            )
+
         self._record_round(
             round_index=len(self._rounds) + 1,
             code=selected_code,
@@ -929,7 +1106,8 @@ class Pipeline:
             token_cost=0,
         )
         logger.info(
-            "联合筛选完成: 候选=%s 选中=%s", len(candidates), len(selected_units)
+            "联合筛选完成: 候选=%s 选中=%s 采纳=%s",
+            len(candidates), len(selected_units), accepted,
         )
 
     @staticmethod
@@ -1041,6 +1219,7 @@ class Pipeline:
         record = RoundRecord(
             round_index=max(1, int(round_index)),
             config_name=self.config_name,
+            sample_id=self.sample.sample_id,
             channel=str(channel),
             test_code=code,
             statement_coverage=float(metrics.get("statement_coverage", 0.0)),
@@ -1322,6 +1501,10 @@ class Pipeline:
                 ],
                 "token_used": self._used_tokens(),
                 "stage_history": self._stage_history,
+                # 失败归因必须能按样本查（验收 G 条：任一失败都要有结构化 fail_reason）。
+                # 此前只存在于内存/records.jsonl，而后者缺 sample_id，导致事后无法归属。
+                "fail_reason": self._last_fail_reason if status in ("failed", "skipped") else None,
+                "last_stage": self._stage_history[-1].get("stage") if self._stage_history else stage,
             }
             write_json(path, payload, indent=2)
         except Exception as exc:  # noqa: BLE001 - 状态保存失败不影响主流程

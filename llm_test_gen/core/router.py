@@ -9,7 +9,11 @@
     1) 硬错误与 AssertionError 失败并存（且存在存活变异体）→ 默认硬错误优先；
     2) 失败全部为 AssertionError 且存活变异体位于已覆盖行 → 优先变异反馈；
     3) 失败全部为 AssertionError 但存活变异体不在已覆盖行 → 执行反馈优先；
-- R4 终止：以上均不满足 → 不精化，直接进入终态过滤与筛选。
+- R4 终止/兜底（2026-11-18 修订）：
+    1) 测试全部通过且无存活变异体 → 真收敛，终止精化（resolution=terminate）；
+    2) 纯断言失败且无存活变异体 → 执行反馈修复测试（resolution=assertion_repair）；
+    3) 其他失败明细（如 TypeError）→ 执行反馈修复（resolution=fallback_execution）；
+    4) 测试未通过但无失败明细、无错误 → 无可执行信号，终止（resolution=no_signal）。
 
 本模块是纯函数式逻辑，不调用 LLM、不读写文件、不依赖全局状态，
 可直接用于单元测试与论文路由分布统计。
@@ -209,21 +213,40 @@ class Router:
                     **common,
                 )
             return RoutingDecision(
-                route=_ROUTE_NONE,
+                route=_ROUTE_EXECUTION,
                 rule="R4",
-                resolution="terminate",
-                rationale="失败全部为 AssertionError 但无存活变异体，按 R4 终止精化",
+                resolution="assertion_repair",
+                rationale=(
+                    "失败全部为 AssertionError 且无存活变异体（变异判定不可用），"
+                    "按 R4 兜底走执行反馈修复测试"
+                ),
                 **common,
             )
 
-        # ---- R4：其他失败（非硬错误、非纯断言）或无可执行信号 ----
+        # ---- R4 兜底：非硬错误、非纯断言的失败（如 TypeError）----
+        # 2026-11-18 修订：旧版直接 terminate，实测 71 个 R4 轮次里 63 个 failed——
+        # 这些失败（典型 TypeError）执行反馈完全可以修复（B5 在同样本上 SC 0.03→0.76），
+        # 终止等于把可修的样本白白放弃。改为路由执行反馈；只有完全无信号时才终止。
+        if failures:
+            return RoutingDecision(
+                route=_ROUTE_EXECUTION,
+                rule="R4",
+                resolution="fallback_execution",
+                rationale=(
+                    f"错误码 {unique_codes} 不含硬错误且非纯断言失败，"
+                    "存在可修复的失败明细，按 R4 兜底走执行反馈"
+                ),
+                **common,
+            )
+
+        # ---- R4 终止：测试未通过但无任何失败明细/错误（无可执行信号）----
         return RoutingDecision(
             route=_ROUTE_NONE,
             rule="R4",
-            resolution="terminate",
+            resolution="no_signal",
             rationale=(
-                f"错误码 {unique_codes} 既不含硬错误，也不是全部 AssertionError，"
-                "按 R4 终止精化"
+                f"测试未通过但无失败明细与错误（错误码 {unique_codes} 为空），"
+                "无可执行信号，按 R4 终止精化"
             ),
             **common,
         )

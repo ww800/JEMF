@@ -449,7 +449,28 @@ def check_router_rules() -> str:
         [_mutant("M005", "第2行")],
         {2},
     )
-    assert (r4_other.route, r4_other.rule) == ("none", "R4"), f"R4 非硬错误分支失败: {r4_other}"
+    # 2026-11-18 修订：可修复失败（TypeError）兜底走执行反馈，不再直接终止
+    assert (r4_other.route, r4_other.rule, r4_other.resolution) == (
+        "execution", "R4", "fallback_execution"
+    ), f"R4 兜底执行分支失败: {r4_other}"
+
+    r4_no_signal = router.route(
+        {"passed": False, "failures": []}, [], set()
+    )
+    assert (r4_no_signal.route, r4_no_signal.rule, r4_no_signal.resolution) == (
+        "none", "R4", "no_signal"
+    ), f"R4 无信号分支失败: {r4_no_signal}"
+
+    r4_assert_repair = router.route(
+        {"passed": False, "failures": [
+            {"test_name": "test_a", "error_type": "AssertionError", "error_message": "assert 1 == 2"}
+        ]},
+        [],
+        set(),
+    )
+    assert (r4_assert_repair.route, r4_assert_repair.rule, r4_assert_repair.resolution) == (
+        "execution", "R4", "assertion_repair"
+    ), f"R4 断言修复分支失败: {r4_assert_repair}"
 
     return "R1/R2/R3(3 方向)/R4 全部通过"
 

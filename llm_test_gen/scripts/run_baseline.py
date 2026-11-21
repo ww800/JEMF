@@ -18,7 +18,9 @@ from __future__ import annotations
 import argparse
 import ast
 import builtins
+import re
 import sys
+import textwrap
 from pathlib import Path
 
 # 允许从项目根目录直接运行
@@ -124,7 +126,10 @@ def extract_method_source(
         [found.lineno] + [d.lineno for d in getattr(found, "decorator_list", [])]
     )
     end = getattr(found, "end_lineno", found.lineno)
-    method_source = "\n".join(lines[start - 1:end])
+    # 类方法在源码中带缩进，直接拼到模块顶层会 unexpected indent。
+    # dedent 去掉公共缩进后再拼 import header（header 自身无缩进），
+    # 保证方法体相对缩进不变、整段源码可 ast.parse。
+    method_source = textwrap.dedent("\n".join(lines[start - 1:end]))
 
     try:
         complexity = ComplexityCalculator(method_source).calculate()
@@ -150,17 +155,23 @@ def extract_method_source(
 
     # 补入模块级 import：方法体与装饰器（如 @recurse(sql.Over)）常引用模块内符号，
     # 仅拼接方法本身会导致 NameError（收集阶段直接报错），进而无法执行任何用例
-    header_imports = [
-        segment
-        for segment in (
-            ast.get_source_segment(source, node)
-            for node in tree.body
-            if isinstance(node, (ast.Import, ast.ImportFrom))
-        )
-        if segment
-    ]
+    future_imports: list[str] = []
+    other_imports: list[str] = []
+    for node in tree.body:
+        if not isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        segment = ast.get_source_segment(source, node)
+        if not segment:
+            continue
+        # from __future__ 必须位于文件最顶部，单独摘出置前，
+        # 否则拼上 bootstrap/import 头后整文件 SyntaxError → 收集失败
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+            future_imports.append(segment)
+        else:
+            other_imports.append(segment)
+    header_imports = other_imports
     code_context = method_source
-    if header_imports:
+    if future_imports or header_imports:
         # 首行把项目根目录加入 sys.path：拼接后的临时文件位于 outputs/，
         # 默认无法 import 被测项目（如 sqlparse），会导致收集阶段 ModuleNotFoundError
         project_root = _detect_project_root(target_file)
@@ -169,22 +180,82 @@ def extract_method_source(
             f"_jemf_sys.path.insert(0, r'{project_root}') "
             f"if r'{project_root}' not in _jemf_sys.path else None"
         )
-        header_lines = [bootstrap]
+        header_lines = [*future_imports, bootstrap]
         # 补充顶层包 import：生成用例常直接写 sqlparse.xxx / click.xxx
         top_package = _detect_top_package(target_file, project_root)
         if top_package:
             header_lines.append(f"import {top_package}")
         header_lines.extend(header_imports)
+        # 相对导入在 outputs/ 独立临时文件里必然 ModuleNotFoundError
+        # （相对的是 llm_test_gen.outputs 而非被测包），按被测模块限定名
+        # 改写为绝对导入，见 _absolutize_relative_import_lines。
+        module_qualname = _module_qualname(target_file, project_root)
+        header_lines = _absolutize_relative_import_lines(header_lines, module_qualname)
         # 补齐同模块依赖：单方法拼接时 unique_justseen/_zip_equal 等符号
         # 否则会在方法体执行时 NameError，全部用例变成不可执行
         dependencies = _referenced_module_dependencies(tree, found, found.name)
-        module_qualname = _module_qualname(target_file, project_root)
         if dependencies and module_qualname:
             header_lines.append(
                 f"from {module_qualname} import {', '.join(dependencies)}"
             )
         code_context = "\n".join(header_lines) + "\n\n" + method_source
+
+    # 方法级样本的绑定问题：
+    # 拼出来的被测副本里只有"方法"这个自由函数，没有它所属的类。测试若写
+    # `ParseResults([...]).deepcopy()`，用的是真实类的方法 → 覆盖率只统计到
+    # def 行（实测 SC 恒为 0.06），而写 `deepcopy(obj)` 的测试才能测到副本，
+    # 同一批数据的口径随 LLM 写法漂移。
+    # 这里补一个"真实类的子类"把方法绑回去：两种调用方式都落到插桩副本。
+    if class_name:
+        qualname = _module_qualname(target_file, _detect_project_root(target_file))
+        if qualname:
+            real_alias = f"_JemfReal{class_name}"
+            code_context += (
+                f"\n\nfrom {qualname} import {class_name} as {real_alias}\n\n"
+                f"class {class_name}({real_alias}):\n"
+                f"    {found.name} = {found.name}\n"
+            )
+        else:
+            logger.debug("未解析出模块限定名，跳过类绑定: %s", target_file)
     return code_context, sample
+
+
+def _absolutize_relative_import_lines(
+    header_lines: list[str], module_qualname: str
+) -> list[str]:
+    """
+    把头部的相对导入（如 from ._compat import isatty）改写为绝对导入。
+
+    方法级拼接会把被测模块的模块级 import 原样拷进 outputs/ 下的独立临时
+    文件，相对导入在该文件里指向 llm_test_gen.outputs.* 而非被测包，
+    pytest 收集阶段整文件报错 → ER=0/MS=0 的口径分裂。按被测模块限定名
+    （如 click.termui）换算：level=L → 去掉限定名末 L 段得到基准包
+    （click.termui 的 from .x import y → from click.x import y）。
+    无法换算（超出包根/无限定名）时保留原行。
+    """
+    if not module_qualname:
+        return header_lines
+    pkg_parts = module_qualname.split(".")
+    pattern = re.compile(r"^(\s*from\s+)(\.{1,})([\w\.]*)\s*(import\b.*)$")
+    out: list[str] = []
+    for chunk in header_lines:
+        # 元素可能是多行文本（如 from .util import (\n    a,\n    b,\n)），
+        # 必须按物理行拆分后逐行匹配，否则 $ 锚定失败整段漏改写
+        for line in chunk.split("\n"):
+            m = pattern.match(line)
+            if not m:
+                out.append(line)
+                continue
+            level = len(m.group(2))
+            keep = len(pkg_parts) - level
+            if keep < 0:
+                out.append(line)
+                continue
+            base = ".".join(pkg_parts[:keep])
+            module = m.group(3)
+            new_mod = f"{base}.{module}" if module else base
+            out.append(f"{m.group(1)}{new_mod} {m.group(4)}")
+    return out
 
 
 def _detect_top_package(target_file: Path, project_root: Path) -> str:

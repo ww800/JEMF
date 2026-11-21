@@ -18,8 +18,10 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import sys
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path
 from typing import Iterable, Optional
@@ -29,6 +31,12 @@ from config.experiment import load_experiment_config
 from config.profiles import get_profile, list_profiles
 from core.pipeline import Pipeline
 from core.recorder import Recorder
+from core.stack_dump import (
+    cancel_watchdog,
+    capture_timeout_evidence,
+    format_current_stacks,
+    install_watchdog,
+)
 from models.record import SampleRecord
 from modules.llm_client import BaseLLMClient, get_llm_client
 from utils.logger import get_logger
@@ -69,6 +77,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="按复杂度层过滤：simple,medium,complex（可逗号组合）",
     )
     parser.add_argument(
+        "--per-level", type=int, default=None,
+        help="分层抽样：每个复杂度层各取 N 个（层内按项目轮转，顺序确定，可复现）",
+    )
+    parser.add_argument(
         "--projects", default=None,
         help="按项目过滤：逗号分隔的项目名，如 sqlparse,click",
     )
@@ -84,8 +96,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--llm-concurrency",
         type=int,
-        default=25,
-        help="外层 LLM 并发门控：同时最多多少个 run 各自独立调 LLM（默认 25，实测 Ark 25 路零 429）",
+        default=4,
+        help=(
+            "外层 LLM 并发门控：同时最多多少个 run 各自独立调 LLM。"
+            "默认 4（2026-11-18 bug #25：25 路会触发积分通道的腾讯云 WAF 403，"
+            "历史成功批次均为 4 路；直连 Ark 可适度提高到 10～25）"
+        ),
     )
     return parser
 
@@ -220,16 +236,63 @@ def _normalize_complexity_filter(raw_values: list[str]) -> set[str]:
     return {normalize_level(value) for value in raw_values}
 
 
+LEVEL_ORDER = ("简单", "中等", "复杂")
+
+
+def stratified_per_level(tasks: list[SampleTask], n: int) -> list[SampleTask]:
+    """
+    每个复杂度层各取 n 个样本（层内按项目轮转，保证跨项目均衡）。
+
+    为什么不用 --limit：--limit 是对筛选结果整体截断，传入多个复杂度时会全落在
+    排序靠前的层上（例如全部取到简单样本），无法做分层。
+
+    确定性：层内保持 CSV 原始顺序，项目名排序后轮转取，同一份 CSV 结果恒定，
+    不受种子影响 —— 便于跨轮次、跨配置严格配对。
+    """
+    from modules.dataset_builder import normalize_level
+
+    groups: dict[str, list[SampleTask]] = {level: [] for level in LEVEL_ORDER}
+    for task in tasks:
+        level = normalize_level(str(task.row_meta.get("complexity_level", "")))
+        groups.setdefault(level, []).append(task)
+
+    picked: list[SampleTask] = []
+    for level in LEVEL_ORDER:
+        bucket = groups.get(level) or []
+        if not bucket:
+            continue
+        by_project: dict[str, list[SampleTask]] = {}
+        for task in bucket:
+            by_project.setdefault(task.project or "", []).append(task)
+        # 队列按项目名排序，保证顺序稳定可复现
+        queues = [list(items) for _, items in sorted(by_project.items())]
+        chosen: list[SampleTask] = []
+        while len(chosen) < n and any(queues):
+            progressed = False
+            for queue in queues:
+                if not queue:
+                    continue
+                chosen.append(queue.pop(0))
+                progressed = True
+                if len(chosen) >= n:
+                    break
+            if not progressed:
+                break
+        picked.extend(chosen)
+    return picked
+
+
 def apply_sample_filters(
     tasks: list[SampleTask], args: argparse.Namespace
 ) -> list[SampleTask]:
     """
-    步骤 49 编排筛选：--sample-ids > --include-backup/--complexity/--projects > --limit。
+    步骤 49 编排筛选：--sample-ids > --include-backup/--complexity/--projects > --per-level > --limit。
 
     说明:
         - 默认只保留主选样本（is_backup=false），--include-backup 才放行备用；
         - --sample-ids 精确命中即返回（最高优先级，不再套用其他筛选）；
-        - --limit 在全部筛选之后截取前 N 个。
+        - --per-level N 在每个复杂度层各取 N 个（层内项目轮转，结果确定）；
+        - --limit 在全部筛选之后截取前 N 个（与 --per-level 同给时 limit 生效在最后）。
     """
     sample_ids = set(_parse_csv_list(getattr(args, "sample_ids", None)))
     if sample_ids:
@@ -252,6 +315,10 @@ def apply_sample_filters(
     projects = set(_parse_csv_list(getattr(args, "projects", None)))
     if projects:
         tasks = [task for task in tasks if task.project in projects]
+
+    per_level = getattr(args, "per_level", None)
+    if per_level:
+        tasks = stratified_per_level(tasks, int(per_level))
 
     limit = getattr(args, "limit", None)
     if limit is not None:
@@ -462,6 +529,58 @@ def _create_llm(needed: bool) -> Optional[BaseLLMClient]:
 
 
 # ============================================================
+# 3.0 通道预检 + 传输层失败识别（2026-11-18 新增）
+# ============================================================
+# 事故背景：积分代理进程被宿主回收后，整批 150 个任务在 4 分钟内
+# 全部以 "Connection error" 失败，而且每个都写了 .done ——
+# 断点把「基础设施挂了」记成「任务跑完了」，续跑直接全跳过。
+# 两道防线：
+#   1) 开跑前做一次极小探测，不通就一个任务都不提交（不污染断点）；
+#   2) 万一跑到中途断链，把这类失败的 .done 撤回，下一轮自动重试。
+_TRANSPORT_ERROR_MARKERS = (
+    "connection error",
+    "connecterror",
+    "apiconnection",
+    "remoteprotocol",
+    "connection refused",
+    "connection reset",
+    "connection aborted",
+    "server disconnected",
+    # 2026-11-18 bug #25：并发 25 路打积分通道触发腾讯云 WAF，
+    # 返回 403 + HTML 拦截页，被当成普通生成失败写进 .done。
+    # 这类失败同样是「基础设施拒绝」，不该占用断点，降并发后可重试。
+    "permissiondeniederror",
+    "waf拦截",
+    "您的请求已中断",
+    "error code: 403",
+)
+
+
+def _is_transport_failure(fail_reason: Optional[str]) -> bool:
+    """判断失败是否属于传输层（代理/网络），这类失败不该占用断点。"""
+    if not fail_reason:
+        return False
+    low = str(fail_reason).lower()
+    return any(marker in low for marker in _TRANSPORT_ERROR_MARKERS)
+
+
+def _probe_llm(llm_client: Optional[BaseLLMClient]) -> tuple[bool, str]:
+    """开跑前的最小连通性探测（约 200 token）。"""
+    if llm_client is None:
+        return False, "LLM 客户端未创建（检查 .env 的 LLM_BASE_URL / LLM_MODEL_NAME）"
+    try:
+        resp = llm_client.generate_text(
+            "只回复 ok", system_prompt="你是连通性探测客户端，只回复 ok", max_tokens=16
+        )
+        usage = getattr(resp, "token_usage", {}) or {}
+        tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
+        return True, f"model={get_settings().model.model_name} tokens={tokens}"
+    except Exception as exc:  # noqa: BLE001
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+
+# ============================================================
 # 3.1 步骤 49：运行 manifest 与失败归因落盘
 # ============================================================
 def write_run_manifest(
@@ -492,6 +611,7 @@ def write_run_manifest(
             "sample_ids": _parse_csv_list(getattr(args, "sample_ids", None)),
             "complexity": _parse_csv_list(getattr(args, "complexity", None)),
             "projects": _parse_csv_list(getattr(args, "projects", None)),
+            "per_level": getattr(args, "per_level", None),
             "include_backup": bool(getattr(args, "include_backup", False)),
             "samples_csv": args.samples or str(_default_samples_csv()),
         },
@@ -598,6 +718,20 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     needs_llm = any(get_profile(name).source == "llm" for name in config_names)
     llm_client = _create_llm(needs_llm and not args.dry_run)
 
+    # ---- 通道预检：不通就不要开跑（避免把 150 个任务全记成失败）----
+    if needs_llm and not args.dry_run:
+        ok, detail = _probe_llm(llm_client)
+        if not ok:
+            print(
+                "[错误] LLM 通道不可用，未提交任何任务（断点未被污染）。\n"
+                f"       原因: {detail}\n"
+                f"       检查代理: curl -s http://127.0.0.1:8756/v1/models "
+                f"-H 'Authorization: Bearer workbuddy-local-proxy'",
+                file=sys.stderr,
+            )
+            return 3
+        print(f"[通道预检] 通过 — {detail}")
+
     if args.dry_run:
         print("将执行的实验任务：")
         for config_name in config_names:
@@ -621,10 +755,17 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         return 0
 
     rows: list[dict] = []
-    # 外层 config×seed 串行 + 内层 task 层 ThreadPoolExecutor 并发
-    # 线程数 = --llm-concurrency（默认 25，实测 Ark 25 路零 429）
+    # ---- 静默挂起看门狗：周期性把主进程所有线程栈写盘 ----
+    # 没有任何超时触发、进程就是不动了（as_completed 死锁/宿主冻结）时，
+    # 事后仍能从 outputs/logs/watchdog_*.log 看出卡在哪个阶段。
+    watchdog_path = install_watchdog()
+    if watchdog_path:
+        print(f"[看门狗] 周期性堆栈快照已启用: {watchdog_path}（JEMF_WATCHDOG_INTERVAL=0 可关）")
+    # 扁平化并发：config × seed × task 全部提交到同一个池，
+    # 配置层也并发（旧实现 as_completed 在 config 循环内，导致配置间串行，
+    # --limit 1 冒烟时退化为纯串行）。线程数 = --llm-concurrency。
     concurrency = max(1, args.llm_concurrency)
-    print(f"[并发门控] 启用 ThreadPoolExecutor，max_workers={concurrency}（实测 Ark 25 路零 429）")
+    print(f"[并发门控] 启用 ThreadPoolExecutor，max_workers={concurrency}（config×seed×样本 全扁平）")
 
     def _run_one_task(
         config_name: str,
@@ -656,73 +797,140 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         result = pipeline.run()
         return _row_from_result(config_name, seed, task, result)
 
-    with ThreadPoolExecutor(max_workers=concurrency) as executor:
-        for config_name in config_names:
-            profile = get_profile(config_name)
-            for seed in seeds:
-                run_id = recorder.build_run_id(
-                    config_name,
-                    seed,
-                    model_name=(
-                        settings.model.model_name if profile.source == "llm" else None
-                    ),
-                )
-                started_at = datetime.now().isoformat(timespec="seconds")
-                write_run_manifest(run_id, config_name, seed, profile, tasks, args, started_at)
-                run_rows: list[dict] = []
-                pending_futures = {}
+    # ---- 预构建所有 run 的 run_id / manifest / 归属表 ----
+    pending_futures: dict = {}
+    run_rows_by_id: dict[str, list[dict]] = {}
+    run_ctx: dict[str, tuple[str, int, ProfileConfig]] = {}
 
-                for task in tasks:
-                    if not args.force and recorder.is_done(
-                        run_id, task.sample.sample_id, config_name
-                    ):
-                        logger.info(
-                            "跳过已完成任务 %s / %s / %s", config_name, seed, task.sample.sample_id
-                        )
-                        run_rows.append(
-                            _row_from_result(
-                                config_name, seed, task, None, status_override="already_done"
-                            )
-                        )
-                        continue
+    # ---- 提交任务 ----
+    # 不用 `with ThreadPoolExecutor(...)`：`with` 退出会 join 所有 worker 线程，
+    # 某个任务卡死时整批永久挂起（线程非 daemon，连解释器退出都会被 atexit join 卡住）。
+    executor = ThreadPoolExecutor(max_workers=concurrency)
+    for config_name in config_names:
+        profile = get_profile(config_name)
+        for seed in seeds:
+            run_id = recorder.build_run_id(
+                config_name,
+                seed,
+                model_name=(
+                    settings.model.model_name if profile.source == "llm" else None
+                ),
+            )
+            started_at = datetime.now().isoformat(timespec="seconds")
+            write_run_manifest(run_id, config_name, seed, profile, tasks, args, started_at)
+            run_rows_by_id.setdefault(run_id, [])
+            run_ctx[run_id] = (config_name, seed, profile)
 
-                    future = executor.submit(
-                        _run_one_task,
-                        config_name, seed, task, profile, recorder, llm_client, run_id, args.force,
+            for task in tasks:
+                if not args.force and recorder.is_done(
+                    run_id, task.sample.sample_id, config_name
+                ):
+                    logger.info(
+                        "跳过已完成任务 %s / %s / %s", config_name, seed, task.sample.sample_id
                     )
-                    pending_futures[future] = task
+                    run_rows_by_id[run_id].append(
+                        _row_from_result(
+                            config_name, seed, task, None, status_override="already_done"
+                        )
+                    )
+                    continue
 
-                # 收集并发结果
-                for future in as_completed(pending_futures):
-                    task = pending_futures[future]
-                    try:
-                        row = future.result()
-                        run_rows.append(row)
-                        logger.info(
-                            "任务完成 %s / %s / %s → status=%s",
-                            config_name, seed, task.sample.sample_id,
-                            row.get("status", "unknown"),
-                        )
-                    except Exception as exc:  # noqa: BLE001 - 单任务失败不中断整批
-                        logger.exception(
-                            "任务异常 %s / %s / %s",
-                            config_name, seed, task.sample.sample_id,
-                        )
-                        run_rows.append(
-                            _row_from_result(
-                                config_name, seed, task, None, status_override="failed"
-                            ) | {"fail_reason": f"{type(exc).__name__}: {exc}"}
-                        )
+                future = executor.submit(
+                    _run_one_task,
+                    config_name, seed, task, profile, recorder, llm_client, run_id, args.force,
+                )
+                pending_futures[future] = (run_id, config_name, seed, task)
 
-                # 失败样本按 fail_reason 分类落盘（步骤 49 / 51 的数据源之一）
-                failure_path = write_run_failures(run_id, run_rows)
-                if failure_path:
-                    logger.info("失败归因已落盘: %s", failure_path)
-                rows.extend(run_rows)
+    # ---- 统一收集：所有配置/种子的任务并发完成 ----
+    # 用 wait(timeout) 轮询而不是 as_completed：as_completed 在没有任何 future 完成时
+    # 会无限阻塞，无法暴露"卡住"。这里带停滞检测：超过 JEMF_STALL_TIMEOUT（默认 30min）
+    # 无任何任务完成 → 落盘全线程堆栈并退出，靠 .done 续跑（已完成的不重复烧额度）。
+    pending = set(pending_futures)
+    last_progress = time.monotonic()
+    try:
+        stall_limit = float(os.environ.get("JEMF_STALL_TIMEOUT", "1800"))
+    except ValueError:
+        stall_limit = 1800.0
+    stalled = False
+    while pending:
+        done, pending = wait(pending, timeout=60, return_when=FIRST_COMPLETED)
+        if not done:
+            idle = time.monotonic() - last_progress
+            if stall_limit > 0 and idle >= stall_limit:
+                stalled = True
+                running = [pending_futures[f] for f in pending]
+                evidence = capture_timeout_evidence(
+                    label="batch_stall",
+                    command=["<run_experiment>", *sys.argv[1:]],
+                    pid=None,
+                    timeout=stall_limit,
+                    elapsed=idle,
+                    stdout_tail="\n".join(
+                        f"{c} / {s} / {t.sample.sample_id}" for (_r, c, s, t) in running[:20]
+                    ),
+                    stderr_tail=f"停滞 {idle:.0f}s，未完成任务数 {len(pending)}",
+                    child_stacks=format_current_stacks("批次停滞时的主进程堆栈"),
+                )
+                print(
+                    f"\n[停滞] 已 {idle/60:.1f} 分钟无任务完成，判定挂起。\n"
+                    f"       未完成: " + ", ".join(
+                        f"{c}/{s}/{t.sample.sample_id}" for (_r, c, s, t) in running[:10]
+                    ) +
+                    f"\n       堆栈证据: {evidence}\n"
+                    f"       已完成任务已写 .done，直接重跑同一命令即可续跑。",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                break
+            continue
+        last_progress = time.monotonic()
+        for future in done:
+            run_id, config_name, seed, task = pending_futures[future]
+            try:
+                row = future.result()
+                run_rows_by_id[run_id].append(row)
+                # 传输层失败不占用断点：撤回 .done，下一轮续跑自动重试
+                if row.get("status") == "failed" and _is_transport_failure(
+                    row.get("fail_reason")
+                ):
+                    recorder.unmark_done(run_id, task.sample.sample_id, config_name)
+                logger.info(
+                    "任务完成 %s / %s / %s → status=%s",
+                    config_name, seed, task.sample.sample_id,
+                    row.get("status", "unknown"),
+                )
+            except Exception as exc:  # noqa: BLE001 - 单任务失败不中断整批
+                logger.exception(
+                    "任务异常 %s / %s / %s",
+                    config_name, seed, task.sample.sample_id,
+                )
+                recorder.unmark_done(run_id, task.sample.sample_id, config_name)
+                run_rows_by_id[run_id].append(
+                    _row_from_result(
+                        config_name, seed, task, None, status_override="failed"
+                    ) | {"fail_reason": f"{type(exc).__name__}: {exc}"}
+                )
+    executor.shutdown(wait=not stalled, cancel_futures=stalled)
+    if stalled:
+        # 卡住的线程无法回收，且 atexit 会 join 它们 → 只能硬退出。
+        # 已完成任务的 .done 已落盘，续跑幂等。
+        for run_id, run_rows in run_rows_by_id.items():
+            write_run_failures(run_id, run_rows)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(4)
+
+    # ---- 按 run_id 落盘失败归因并汇总（保持原有产物结构）----
+    for run_id, run_rows in run_rows_by_id.items():
+        failure_path = write_run_failures(run_id, run_rows)
+        if failure_path:
+            logger.info("失败归因已落盘: %s", failure_path)
+        rows.extend(run_rows)
 
     _print_summary(rows)
     csv_path = _write_summary_csv(rows, args.output_csv)
     print(f"\n汇总 CSV 已写入: {csv_path}")
+    cancel_watchdog()
     return 0
 
 

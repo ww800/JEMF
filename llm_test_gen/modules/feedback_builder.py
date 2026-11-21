@@ -22,7 +22,6 @@
 
 import json
 from enum import Enum
-from typing import Optional
 
 from config.config import get_settings
 from config.template_config import get_template_config

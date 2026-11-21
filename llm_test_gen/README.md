@@ -2,7 +2,7 @@
 
 基于大模型反馈闭环的 Python 单元测试自动生成与评估工具：自动生成测试 → 执行验证 → 双通道反馈精化（执行反馈 / 变异反馈）→ 幻觉过滤 → 覆盖—变异—规模联合筛选。
 
-项目按《实验步骤_最终版》的 **67 步**流程推进，当前已完成 **步骤 1～59**（阶段一～五全部完成，阶段六 56～59 代码完成）：8 组基线 + 2 组消融（B9/B10）可在统一入口下运行，评测集已基于 6 个真实开源项目构建（120 主选 + 18 备用），并已用本地 `qwen2.5-coder:3b` 跑通「单方法 × 8 组」全链路冒烟验证；受控缺陷集、多维批量开关、汇总/统计检验/成本分析、消融/贡献分解/敏感性脚本全部就绪——**步骤 49 全量运行待执行**，步骤 55/61 待真实数据，步骤 60（mutmut 交叉验证）暂缓。
+项目按《实验步骤_最终版》的 **67 步**流程推进，当前已完成 **步骤 1～59**（阶段一～五全部完成，阶段六 56～59 代码完成）：8 组基线 + 2 组消融（B9/B10）可在统一入口下运行，评测集已基于 6 个真实开源项目构建（120 主选 + 18 备用），并已跑通「单方法 × 8 组」全链路冒烟验证（早期链路自检使用本地 `qwen2.5-coder:3b`，**当前主模型为豆包 `doubao-seed-evolving`**）；受控缺陷集、多维批量开关、汇总/统计检验/成本分析、消融/贡献分解/敏感性脚本全部就绪——**步骤 49 全量运行待执行**，步骤 55/61 待真实数据，步骤 60（mutmut 交叉验证）暂缓。
 
 ## 完成度总览
 
@@ -23,7 +23,7 @@
 
 | # | 能力 | 对应步骤 | 模块 |
 |---|---|---|---|
-| 1 | 后端一键切换（Ollama / DeepSeek 等 OpenAI 兼容端点） | 1～2 | `config` + `llm_client` |
+| 1 | 后端一键切换（豆包 / Ollama 等 OpenAI 兼容端点） | 1～2 | `config` + `llm_client` |
 | 2 | **LLM 磁盘响应缓存** + **按样本 Token 记账** | 4 | `llm_client` |
 | 3 | **实验记录、配置快照与断点续跑** | 8 | `core/recorder` + `models/record` |
 | 4 | 代码解析：签名 / 标识符 / 分支异常 / 圈复杂度与打标 | 9～11 | `code_parser` / `branch_extractor` / `complexity_calculator` |
@@ -153,10 +153,10 @@ llm_test_gen/
 # 1. 安装依赖
 pip install -r requirements.txt
 
-# 2. 配置（在 llm_test_gen/ 目录下创建 .env）
-LLM_BASE_URL=https://api.deepseek.com/v1
-LLM_API_KEY=sk-你的key
-LLM_MODEL_NAME=deepseek-chat
+# 2. 配置（在 llm_test_gen/ 目录下创建 .env；当前主模型为豆包）
+LLM_BASE_URL=https://ark.cn-beijing.volces.com/api/v3
+LLM_API_KEY=你的key
+LLM_MODEL_NAME=doubao-seed-evolving
 
 # 3. 运行最小闭环（务必在 llm_test_gen/ 目录内运行）
 cd llm_test_gen
@@ -177,7 +177,7 @@ python -m main
 | `outputs/dataset/` | ❌ | 评测集（`eval_set_120.csv` / `inventory.csv` / `projects.json`） | 由 `build_dataset` 生成 |
 | `outputs/runs/`、`outputs/reports/`、`outputs/cache/` | ❌ | 运行记录、汇总报告、LLM 响应缓存 | 运行后生成；跨机器迁移时按需拷贝 |
 
-配置示例（火山方舟 Ark 与 DeepSeek 均走 OpenAI 兼容协议，只改 `.env` 不改代码）：
+配置示例（当前主模型为火山方舟豆包，走 OpenAI 兼容协议，只改 `.env` 不改代码）：
 
 ```bash
 LLM_BASE_URL=https://ark.cn-beijing.volces.com/api/v3
@@ -260,7 +260,7 @@ python -m scripts.run_experiment --config B1 --samples samples.csv --dry-run
 - 八组共用同一评测集、同一模型、同一种子、同一指标函数、同一变异体池
 - **多轮择优统一采用四指标等权（SC/BC/ER/MS 各 0.25）**，不因组而异
 - 结果按样本落盘并汇总为 CSV，支持断点续跑与 `--force` 强制重跑
-- `run_id` 追加模型标识（如 `2026-11-07_B8_42_qwen2.5-coder_3b`），汇总 CSV 增加 `model` 列；换基座后不会因同名 run 被断点续跑误判为「已完成」
+- `run_id` 追加模型标识（如 `2026-11-16_B8_42_doubao-seed-evolving`），汇总 CSV 增加 `model` 列；换基座后不会因同名 run 被断点续跑误判为「已完成」
 
 ### 单方法全链路冒烟（步骤 1～47）
 
@@ -280,7 +280,7 @@ python -m scripts.run_experiment --config all \
   --method group_over --seed 42 --force
 ```
 
-最近一次结果（`outputs/reports/experiment_summary_20261107_164633.csv`，模型 `qwen2.5-coder:3b`）：
+历史冒烟结果（`outputs/reports/experiment_summary_20261107_164633.csv`，当时使用本地模型 `qwen2.5-coder:3b`，非论文数据；论文数据由当前主模型豆包产出）：
 
 | 组 | 状态 | SC | BC | ER | MS | HR | TC | 轮次 |
 |---|---|---|---|---|---|---|---|---|
@@ -449,7 +449,7 @@ EXP_* 开关（`config/experiment.py`，`.env` 可覆盖）：
 |---|---|---|
 | `LLM_BASE_URL` | `http://localhost:11434/v1` | API 基础地址 |
 | `LLM_API_KEY` | `ollama` | API 密钥 |
-| `LLM_MODEL_NAME` | `qwen2.5-coder:3b` | 模型名称 |
+| `LLM_MODEL_NAME` | `doubao-seed-evolving` | 模型名称（当前主模型；代码默认值仍为 qwen2.5-coder:3b，实际以 `.env` 为准） |
 | `LLM_TEMPERATURE` | `0.2` | 生成温度（论文口径） |
 | `LLM_MAX_TOKENS` | `2048` | 单次最大输出 token |
 | `LLM_THINKING_BUDGET` | `3000` | 推理模型思维链 token 预算（以 `max_completion_tokens` 下发；0=不限制） |

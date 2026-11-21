@@ -32,7 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +43,8 @@ except ImportError:  # pragma: no cover
 
 from config.template_config import get_template_config
 from models.result import MutationInfo, MutationTestSummary
+from core.code_sanitize import strip_real_module_target_imports as _strip_real_module_target_imports
+from core.subprocess_tree import run_capture as _run_capture
 from modules.executor import _module_level_names
 from modules.mutator import Mutator
 
@@ -122,8 +124,10 @@ def _worker_run_one_mutant(
             test_file,
         ]
         try:
-            proc = _subprocess.run(
-                cmd, cwd=tmp_dir, timeout=timeout_seconds, capture_output=True,
+            proc = _run_capture(
+                cmd, cwd=tmp_dir, timeout=timeout_seconds, text=False,
+                # 单变异体超时是正常语义（按杀死计），抓栈只会拖慢吞吐
+                label="mutation", capture_evidence=False,
             )
             ret = proc.returncode
         except _subprocess.TimeoutExpired:
@@ -141,6 +145,43 @@ def _worker_run_one_mutant(
         try:
             _shutil.rmtree(tmp_dir)
         except Exception:
+            pass
+
+
+def _shutdown_pool(pool: ProcessPoolExecutor, grace_seconds: float = 2.0) -> None:
+    """
+    有界关闭进程池（bug #21）。
+
+    ``with ProcessPoolExecutor(...)`` 退出时会 ``shutdown(wait=True)`` → join 全部
+    worker；只要有一个 worker 卡在子进程/系统调用里不出来，这个 join 就永不返回，
+    整个样本、进而整批实验静默挂起（2026-11-18 看门狗实锤：
+    ``mutation_tester.py:434 __exit__`` → ``process.py:568 _join_executor_internals``）。
+
+    因此改为：不等待 → 主动 terminate → 短超时收尸 → 仍活着就 kill。
+    变异体执行是"一次性任务"，杀掉不会影响已收集到的结果。
+    """
+    procs = []
+    try:
+        procs = list(getattr(pool, "_processes", {}).values())
+    except Exception:  # noqa: BLE001
+        procs = []
+    try:
+        pool.shutdown(wait=False, cancel_futures=True)
+    except Exception:  # noqa: BLE001
+        pass
+    for proc in procs:
+        try:
+            if proc.is_alive():
+                proc.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+    for proc in procs:
+        try:
+            proc.join(timeout=grace_seconds)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=1)
+        except Exception:  # noqa: BLE001
             pass
 
 
@@ -280,6 +321,27 @@ class MutationTester:
     # --------------------------------------------------------
     # 并发决策
     # --------------------------------------------------------
+    @staticmethod
+    def _parallel_deadline(mutant_count: int, workers: int) -> float:
+        """
+        变异体并行的总时间预算（秒）。
+
+        思路：每个变异体最多烧 ``_timeout_seconds``；按 workers 摊平后加余量，
+        留出进程启动/收尸开销。目的不是精确，而是"绝不无限等"。
+        可用 MUTATION_TOTAL_TIMEOUT 覆盖（0 表示不设上限，退回旧行为）。
+        """
+        override = os.environ.get("MUTATION_TOTAL_TIMEOUT")
+        if override:
+            try:
+                value = float(override)
+                if value <= 0:
+                    return float("inf")
+                return value
+            except ValueError:
+                pass
+        per_wave = math.ceil(mutant_count / max(1, workers))
+        return per_wave * 60.0 + 180.0
+
     @staticmethod
     def _decide_workers(mutant_count: int) -> int:
         """
@@ -427,30 +489,60 @@ class MutationTester:
 
             parallel_ok = True
             try:
-                with ProcessPoolExecutor(max_workers=workers) as pool:
+                pool = ProcessPoolExecutor(max_workers=workers)
+                try:
                     future_map = {
                         pool.submit(
                             _worker_run_one_mutant, md, target_code, test_code, self._timeout_seconds
                         ): md["mutant_id"]
                         for md in mutant_dicts
                     }
-                    for future in as_completed(future_map):
+                    # 总预算：单个变异体的超时 × 轮数 + 余量。
+                    # 没有总预算时，只要有一个 worker 卡住，as_completed 就永远等下去
+                    # （2026-11-18 实测整批静默挂起 15 分钟以上）。
+                    deadline = time.monotonic() + self._parallel_deadline(len(mutants), workers)
+                    pending = set(future_map)
+                    while pending:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            logger.warning(
+                                "MutationTester: 变异执行总预算耗尽，%d 个变异体未测（记 error）",
+                                len(pending),
+                            )
+                            break
+                        done, pending = wait(
+                            pending,
+                            timeout=min(30.0, remaining),
+                            return_when=FIRST_COMPLETED,
+                        )
+                        for future in done:
+                            mid = future_map[future]
+                            try:
+                                outcome = future.result()
+                            except Exception as exc:  # noqa: BLE001 — worker 顶层兜底后仍抛才算真崩
+                                logger.warning("MutationTester: worker 进程崩了 %s: %s", mid, exc)
+                                outcome = {"mutant_id": mid, "killed_status": "error"}
+                            status = outcome["killed_status"]
+                            m = mutant_by_id[mid]
+                            m.kill_status = status
+                            if status == "killed":
+                                killed_count += 1
+                            elif status == "alive":
+                                survived_count += 1
+                            else:
+                                error_count += 1
+                            results.append(m)
+                    # 预算耗尽仍未返回的变异体：显式记 error，避免 results 缺项
+                    for future in pending:
                         mid = future_map[future]
-                        try:
-                            outcome = future.result()
-                        except Exception as exc:  # noqa: BLE001 — worker 顶层兜底后仍抛才算真崩
-                            logger.warning("MutationTester: worker 进程崩了 %s: %s", mid, exc)
-                            outcome = {"mutant_id": mid, "killed_status": "error"}
-                        status = outcome["killed_status"]
+                        if mid in {m.mutant_id for m in results}:
+                            continue
                         m = mutant_by_id[mid]
-                        m.kill_status = status
-                        if status == "killed":
-                            killed_count += 1
-                        elif status == "alive":
-                            survived_count += 1
-                        else:
-                            error_count += 1
+                        m.kill_status = "error"
+                        error_count += 1
                         results.append(m)
+                finally:
+                    _shutdown_pool(pool)
             except Exception as exc:  # noqa: BLE001 — 并行层整体炸了，回退串行
                 logger.warning(
                     "MutationTester: ProcessPoolExecutor 启动失败（%s），回退串行", exc,
@@ -547,11 +639,13 @@ class MutationTester:
                 test_file,
             ]
             try:
-                proc = subprocess.run(
+                proc = _run_capture(
                     cmd,
                     cwd=tmp_dir,
                     timeout=self._timeout_seconds,
-                    capture_output=True,  # 只取返回码，不解析输出（bytes 避免编码问题）
+                    text=False,  # 只取返回码，不解析输出（bytes 避免编码问题）
+                    label="mutation",
+                    capture_evidence=False,
                 )
                 ret = proc.returncode
             except subprocess.TimeoutExpired:
@@ -822,6 +916,13 @@ class MutationTester:
             return test_code
 
         mutant_names = _module_level_names(target_file)
+        # 与 TestRunner / CoverageAnalyzer 同口径：剥离"从真实模块 import 被测符号"
+        # 的语句。否则 LLM 写错的模块路径（如 sqlparse.grouping）会在 pytest 收集期
+        # ModuleNotFoundError → 所有变异体 error → MS 恒为 0。被测符号由下方
+        # `from target_xxx import ...` 与 rebind 统一提供，无需真实模块 import。
+        test_code = _strip_real_module_target_imports(
+            test_code, set(mutant_names), target_name
+        )
         try:
             tree = ast.parse(test_code)
         except SyntaxError:

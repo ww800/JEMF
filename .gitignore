@@ -47,3 +47,15 @@ llm_test_gen/data/manual_tests/*
 dist/
 build/
 
+
+# WorkBuddy 积分通道本地转换服务：依赖体积 1.6MB，npm install 可重建，不入库
+llm_test_gen/wb_llm_proxy/node_modules/
+llm_test_gen/wb_llm_proxy/package-lock.json
+# 转换服务的本地配置（含应用凭据），不入库
+llm_test_gen/wb_llm_proxy/config.local.json
+# 转换服务运行时产物与本地登录态/凭据，不入库
+llm_test_gen/wb_llm_proxy/proxy.log
+llm_test_gen/wb_llm_proxy/proxy.pid
+llm_test_gen/wb_llm_proxy/pw.local.txt
+llm_test_gen/wb_llm_proxy/wb_session_storage.json
+llm_test_gen/wb_llm_proxy/signin.js

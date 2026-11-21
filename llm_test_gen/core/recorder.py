@@ -14,6 +14,7 @@ run_id 由「日期_配置名_种子」组合生成，例如 `2026-11-06_B5_42`�
 from __future__ import annotations
 
 import json
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import List
@@ -23,6 +24,10 @@ from utils.helpers import safe_filename, timestamp, to_json
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+# .done 的「追加」与「撤回重写」必须互斥：run_experiment 是多线程并发写，
+# 无锁重写会丢掉其它线程刚追加的行（2026-11-18 新增 unmark_done 时同步加锁）。
+_DONE_LOCK = threading.Lock()
 
 
 class Recorder:
@@ -249,11 +254,43 @@ class Recorder:
         path = self._done_file(run_id)
         key = self._done_key(sample_id, config_name)
 
-        if not self.is_done(run_id, sample_id, config_name):
-            with path.open("a", encoding="utf-8") as f:
-                f.write(key + "\n")
+        with _DONE_LOCK:
+            if not self.is_done(run_id, sample_id, config_name):
+                with path.open("a", encoding="utf-8") as f:
+                    f.write(key + "\n")
         logger.info("标记完成 run=%s key=%s", run_id, key)
         return path
+
+    def unmark_done(self, run_id: str, sample_id: str, config_name: str) -> bool:
+        """
+        撤回某个完成标记（用于「传输层故障」这类不该算完成的失败）。
+
+        背景（2026-11-18）：积分代理进程被宿主回收后，150 个任务在 4 分钟内
+        以 ``Connection error`` 全部失败并写入 .done，导致续跑时全部被跳过——
+        断点把"基础设施挂了"误记成"任务跑完了"。因此传输层失败必须在落盘后
+        撤回标记，让下一轮续跑重新尝试。
+
+        返回是否真的删掉了标记。
+        """
+        path = self._done_file(run_id)
+        if not path.exists():
+            return False
+        key = self._done_key(sample_id, config_name)
+        with _DONE_LOCK:
+            try:
+                lines = path.read_text(encoding="utf-8").splitlines()
+            except Exception:
+                return False
+            kept = [ln for ln in lines if ln.strip() and ln.strip() != key]
+            if len(kept) == len([ln for ln in lines if ln.strip()]):
+                return False
+            try:
+                path.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("撤回完成标记失败 %s: %s", key, exc)
+                return False
+        logger.warning("撤回完成标记（传输层故障，续跑时重试）run=%s key=%s", run_id, key)
+        return True
 
     def load_done_keys(self, run_id: str) -> List[str]:
         """读取某运行下的全部完成标记 key"""

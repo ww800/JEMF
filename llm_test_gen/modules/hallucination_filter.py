@@ -284,6 +284,72 @@ def _iter_strings(node: ast.AST) -> Iterable[str]:
             yield child.value
 
 
+# pytest 临时目录 fixture：其构造出的文件路径在测试运行时才存在，
+# 不能在静态过滤时用 os.path.exists 判为"虚构路径"（规则6 误杀防护）。
+_PYTEST_TMP_FIXTURES: frozenset[str] = frozenset({
+    "tmp_path", "tmp_path_factory", "tmpdir", "tmpdir_factory",
+})
+
+
+def _is_tmp_path_expr(node: ast.AST) -> bool:
+    """表达式是否以 pytest 临时目录 fixture 为根（含 Path(tmp_path) 包装）"""
+    return any(
+        isinstance(child, ast.Name) and child.id in _PYTEST_TMP_FIXTURES
+        for child in ast.walk(node)
+    )
+
+
+def _iter_rule6_strings(node: ast.AST) -> Iterable[str]:
+    """
+    规则6（虚构资源引用）专用字符串迭代：在 _iter_strings 基础上，
+    豁免作为 pytest 临时目录构造参数的文件名字面量。
+
+    典型误杀场景：
+        tmp_path / "data.txt"              -> "data.txt" 运行时才创建
+        tmpdir.join("empty.bin")           -> 同上
+        tmp_path_factory.mktemp("sub") / "x.txt"
+        os.path.join(tmp_path, "data.bin")
+
+    豁免仅针对与临时目录表达式绑定的字符串；硬编码绝对路径、URL、
+    独立文件名（如 open("data.txt")）仍照常做存在性校验。
+    """
+    exempt_ids: set[int] = set()
+    for child in ast.walk(node):
+        # tmp_path / "data.txt" 或 Path(tmp_path) / "data.txt"
+        if isinstance(child, ast.BinOp) and isinstance(child.op, ast.Div):
+            if _is_tmp_path_expr(child.left) and not _is_tmp_path_expr(child.right):
+                for sub in ast.walk(child.right):
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                        exempt_ids.add(id(sub))
+        # tmpdir.join("x") / tmp_path_factory.mktemp("x") / os.path.join(tmp_path, "x")
+        elif isinstance(child, ast.Call):
+            func = child.func
+            join_like = (
+                isinstance(func, ast.Attribute)
+                and func.attr in {"join", "joinpath", "mktemp", "mkdir"}
+            )
+            if join_like and any(_is_tmp_path_expr(a) for a in child.args):
+                for arg in child.args:
+                    for sub in ast.walk(arg):
+                        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                            exempt_ids.add(id(sub))
+
+    body = getattr(node, "body", None)
+    doc_node = None
+    if isinstance(body, list) and body:
+        first = body[0]
+        if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
+            if isinstance(first.value.value, str):
+                doc_node = first.value
+    for child in ast.walk(node):
+        if isinstance(child, ast.Constant) and isinstance(child.value, str):
+            if doc_node is not None and child is doc_node:
+                continue
+            if id(child) in exempt_ids:
+                continue
+            yield child.value
+
+
 def _expr_names(node: ast.AST) -> set[str]:
     """收集表达式内引用的全部 Name（Load）"""
     return {
@@ -429,7 +495,7 @@ class HallucinationFilter:
         }
         module_resources = self._collect_module_level_strings(tree)
         module_imports = self._module_level_import_nodes(tree)
-        helper_resources = [s for node in helpers.values() for s in _iter_strings(node)]
+        helper_resources = [s for node in helpers.values() for s in _iter_rule6_strings(node)]
 
         # ---------- 阶段1：H1（规则1 / 规则4 / 规则6） ----------
         unit_hits: dict[str, set[str]] = {}
@@ -685,7 +751,7 @@ class HallucinationFilter:
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 continue
-            strings.extend(_iter_strings(node))
+            strings.extend(_iter_rule6_strings(node))
         return strings
 
     # --------------------------------------------------------
@@ -896,7 +962,7 @@ class HallucinationFilter:
                 details.append(f"{RULE_NAMES[RULE4]}：非法依赖 {illegal}")
 
         if self._enabled[RULE6]:
-            hit_strings = list(module_resources) + list(helper_resources) + list(_iter_strings(unit.node))
+            hit_strings = list(module_resources) + list(helper_resources) + list(_iter_rule6_strings(unit.node))
             fabricated = self._find_fictional_resources(hit_strings)
             if fabricated:
                 rules.add(RULE6)
@@ -1225,18 +1291,37 @@ class HallucinationFilter:
         asserts: list[ast.Assert],
     ) -> bool:
         """
-        弱断言判定：断言是否引用了被测方法的返回值/输出。
+        弱断言判定：断言是否引用了被测方法的返回值/输出/原地修改后的入参。
 
         保守策略：
         - 断言表达式内直接出现对被测方法（或间接辅助函数）的调用 → 相关；
         - 断言引用"派生变量"（由被测方法调用赋值、可传递）→ 相关；
+        - 断言引用"原地修改入参"：被测方法为 mutator（如 group_over(tlist) 原地
+          修改传入对象并返回 None）时，传给被测方法调用的入参变量在调用后被修改，
+          对该变量（含其属性/索引，如 tlist.tokens）的断言属于有效判定 → 相关；
         - 断言引用 capsys/caplog 等输出夹具 → 相关；
         - 否则判为弱断言。
+
+        说明：原地修改入参只取"直接传给被测方法调用的 Name 实参"，并参与派生链
+        传播（例如 result = func(obj) 后断言 result 也算相关）；不把辅助函数自身
+        定义的局部变量纳入，避免放宽到与被测逻辑无关的对象。
         """
         if not target_name:
             return True
 
-        derived: set[str] = set()
+        # 原地修改型入参：直接传给被测方法（或间接辅助函数）调用的 Name 实参。
+        mutated_inputs: set[str] = set()
+        for call in _iter_calls(node):
+            name = _call_name(call.func)
+            if name != target_name and not (name and name in helper_targets):
+                continue
+            for arg in list(call.args) + [kw.value for kw in call.keywords]:
+                # 只认简单 Name 实参（如 group_over(tlist)），复杂表达式不入集合，
+                # 避免把构造性临时量的内部名误判为"被修改对象"。
+                if isinstance(arg, ast.Name):
+                    mutated_inputs.add(arg.id)
+
+        derived: set[str] = set(mutated_inputs)
         changed = True
         while changed:
             changed = False

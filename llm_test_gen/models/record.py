@@ -34,6 +34,8 @@ class RoundRecord(BaseModel):
 
     round_index: int = Field(ge=1, description="轮次序号，从 1 开始")
     config_name: str = Field(description="实验配置名：B5 / B6 等")
+    # 2026-11-18 新增：records.jsonl 此前没有样本归属，失败/耗时无法按样本查
+    sample_id: Optional[str] = Field(default=None, description="样本标识（项目::文件::方法）")
     channel: str = Field(description="反馈通道：execution / mutation")
     test_code: str = Field(default="", description="本轮测试代码快照")
     statement_coverage: float = Field(default=0.0, ge=0.0, le=1.0, description="语句覆盖率")

@@ -26,6 +26,7 @@ from typing import Optional
 from pydantic import BaseModel, Field
 
 from config.config import get_settings
+from core.subprocess_tree import run_capture
 from utils.helpers import safe_filename
 from utils.logger import get_logger
 
@@ -43,6 +44,9 @@ class PynguinResult(BaseModel):
     fail_reason: Optional[str] = Field(default=None, description="跳过/失败原因")
     output_dir: Optional[str] = Field(default=None, description="Pynguin 输出目录")
     command: list[str] = Field(default_factory=list, description="实际执行的命令（便于复现）")
+    evidence_path: Optional[str] = Field(
+        default=None, description="超时时的堆栈证据文件（core.stack_dump 落盘）"
+    )
 
 
 # ============================================================
@@ -159,13 +163,16 @@ class PynguinRunner:
                 "--maximum-search-time",
                 str(self.search_time),
             ]
-            proc = subprocess.run(
+            # Pynguin 内部会 fork multiprocessing worker；原生 timeout 只杀主进程，
+            # worker 持有 stdout 管道会让 communicate 永久阻塞（实测卡死 28 分钟）。
+            # 改用进程树安全执行，超时连带清理所有后代进程。
+            proc = run_capture(
                 command,
                 cwd=str(work_dir),
-                capture_output=True,
                 text=True,
                 timeout=self.timeout_seconds,
                 env=self._build_env(),
+                label="pynguin",
             )
             if proc.returncode != 0:
                 detail = (proc.stderr or proc.stdout or "").strip().splitlines()
@@ -194,16 +201,20 @@ class PynguinRunner:
                 output_dir=str(out_dir),
                 command=command,
             )
-        except subprocess.TimeoutExpired:
-            logger.warning("Pynguin 生成超时（%ss）", self.timeout_seconds)
+        except subprocess.TimeoutExpired as exc:
+            evidence = getattr(exc, "evidence_path", None)
+            logger.warning(
+                "Pynguin 生成超时（%ss），堆栈证据: %s", self.timeout_seconds, evidence
+            )
             return PynguinResult(
                 status="failed",
                 fail_reason="pynguin_timeout",
                 output_dir=str(out_dir),
                 command=command,
+                evidence_path=evidence,
             )
         except Exception as exc:  # noqa: BLE001 - 不中断整批实验
-            logger.warning("Pynguin 执行失败: %s", exc)
+            logger.exception("Pynguin 执行失败: %s", exc)
             return PynguinResult(
                 status="failed",
                 fail_reason=f"pynguin_error: {type(exc).__name__}: {exc}",

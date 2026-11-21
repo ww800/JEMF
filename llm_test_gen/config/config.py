@@ -119,6 +119,14 @@ class ModelConfig(BaseModel):
         gt=0,
         description="单次生成最大 token 数",
     )
+    reasoning_effort: str = Field(
+        default="",
+        description=(
+            "思考深度（MiniMax M3.1-Flash 等思考型模型专用）：low/medium/high/xhigh/max。"
+            "空串表示不下发该参数（如豆包/Ollama）。思考不可关闭，档位越低越省 token，"
+            "模拟量/找 bug 跑建议 low，正式实验建议 medium 及以上"
+        ),
+    )
     thinking_budget: int = Field(
         default=3000,
         ge=0,
@@ -345,6 +353,7 @@ def get_settings() -> Settings:
             model_name=_env_str("LLM_MODEL_NAME", "qwen2.5-coder:3b"),
             temperature=_env_float("LLM_TEMPERATURE", DEFAULT_TEMPERATURE),
             max_tokens=_env_int("LLM_MAX_TOKENS", 2048),
+            reasoning_effort=_env_str("LLM_REASONING_EFFORT", ""),
             thinking_budget=_env_int("LLM_THINKING_BUDGET", 3000),
             thinking_escalation_factor=_env_int("LLM_THINKING_ESCALATION_FACTOR", 3),
             max_token_budget=_env_int("LLM_MAX_TOKEN_BUDGET", MAX_TOKEN_BUDGET),

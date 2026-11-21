@@ -22,7 +22,7 @@ import sys
 import traceback
 from typing import Optional
 
-from config.config import get_settings, print_config
+from config.config import get_settings
 from core.test_runner import TestRunner
 from modules.feedback_builder import FeedbackBuilder
 from modules.llm_client import get_llm_client

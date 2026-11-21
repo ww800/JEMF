@@ -22,6 +22,14 @@ LLM Unit Test Generator
         from modules.llm_client import get_llm_client
 """
 
+import platform as _platform
+
+# Windows 兜底：Python 3.13 的 platform.system()/uname() 会走 WMI 查询，
+# 在 WMI 服务响应缓慢/挂起的机器上会阻塞导入链（如 aiohttp 导入）。
+# 置空 _wmi 使其退回注册表/_syscmd_ver 路径，Linux 上此属性不存在则无操作。
+if hasattr(_platform, "_wmi"):
+    _platform._wmi = None
+
 __version__ = "0.1.0"
 
 __all__ = ["__version__"]

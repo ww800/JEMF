@@ -298,6 +298,9 @@ class OpenAICompatibleClient(BaseLLMClient):
         self._thinking_budget: int = settings.model.thinking_budget
         self._thinking_escalation: int = settings.model.thinking_escalation_factor
         self._keep_alive: str = keep_alive
+        # 思考深度（MiniMax M3.1-Flash 等思考型模型）：空串不下发，
+        # 非空时经 extra_body 透传（OpenAI SDK 对该字段按 extra body 处理最稳妥）
+        self._reasoning_effort: str = (settings.model.reasoning_effort or "").strip()
 
         # 初始化 OpenAI 客户端实例
         # - max_retries=0：关闭 SDK 内部重试。SDK 默认会自行重试 2 次，
@@ -322,13 +325,49 @@ class OpenAICompatibleClient(BaseLLMClient):
         self._call_count: int = 0
 
         # 按样本累计 Token（步骤4：TC 指标的唯一数据来源）
-        self._sample_id: Optional[str] = None
-        self._sample_usage: TokenUsage = TokenUsage()
-        self._sample_call_count: int = 0
+        # 用 thread-local：全量实验样本层并发时，多个 run 共享同一 client 实例，
+        # 若记账是实例级单份状态会互相清零/串台（A 的 token 算到 B 头上）。
+        # 每个 worker 线程跑完整一个 Pipeline（begin→accumulate→end 同一线程），
+        # thread-local 保证各记各的。
+        self._sample_local = threading.local()
 
         # 磁盘缓存开关与命中计数
         self._cache_enabled: bool = settings.model.enable_response_cache
         self._cache_hits: int = 0
+
+    # ---- 样本级记账：thread-local 隔离，访问接口与旧实例字段一致 ----
+    def _ensure_sample_local(self) -> threading.local:
+        # 惰性初始化：兼容 object.__new__ 构造（离线验收脚本会绕过 __init__）
+        if not hasattr(self, "_sample_local"):
+            self._sample_local = threading.local()
+        return self._sample_local
+
+    @property
+    def _sample_id(self) -> Optional[str]:
+        return getattr(self._ensure_sample_local(), "sample_id", None)
+
+    @_sample_id.setter
+    def _sample_id(self, value: Optional[str]) -> None:
+        self._ensure_sample_local().sample_id = value
+
+    @property
+    def _sample_usage(self) -> TokenUsage:
+        local = self._ensure_sample_local()
+        if not hasattr(local, "sample_usage"):
+            local.sample_usage = TokenUsage()
+        return local.sample_usage
+
+    @_sample_usage.setter
+    def _sample_usage(self, value: TokenUsage) -> None:
+        self._ensure_sample_local().sample_usage = value
+
+    @property
+    def _sample_call_count(self) -> int:
+        return getattr(self._ensure_sample_local(), "sample_call_count", 0)
+
+    @_sample_call_count.setter
+    def _sample_call_count(self, value: int) -> None:
+        self._ensure_sample_local().sample_call_count = value
 
     def _build_messages(
         self,
@@ -368,6 +407,12 @@ class OpenAICompatibleClient(BaseLLMClient):
             return {"max_completion_tokens": tokens + budget}
         return {"max_tokens": tokens}
 
+    def _reasoning_effort_kwargs(self) -> dict:
+        """思考型模型（MiniMax M3.1-Flash 等）的思考深度透传；未配置返回空 dict。"""
+        if self._reasoning_effort:
+            return {"extra_body": {"reasoning_effort": self._reasoning_effort}}
+        return {}
+
     def generate_text(
         self,
         prompt: str,
@@ -378,7 +423,8 @@ class OpenAICompatibleClient(BaseLLMClient):
         """
         同步生成文本（含重试、异常处理和 token 消耗统计）。
 
-        重试策略：指数退避（1s → 2s → 4s），达到 max_retries 后抛出异常。
+        重试策略：最多 3 次，指数退避（1s → 2s），超过即抛异常。
+        每次调用受 call_deadline 墙钟护栏约束，不会无限挂起。
         返回 LLMResponse 对象，同时包含生成文本和 token usage。
         """
         messages = self._build_messages(prompt, system_prompt)
@@ -410,8 +456,9 @@ class OpenAICompatibleClient(BaseLLMClient):
                 return LLMResponse(text=cached.get("text", ""), token_usage=usage, cache_hit=True)
 
         last_exception: Optional[Exception] = None
-        # 循环上限：普通错误 self._max_retries 次，429 限流最多 5 次
-        max_attempts = max(self._max_retries, 5)
+        # 循环上限统一为 3 次：每次墙钟护栏 300s，3 次最坏 15 分钟即放弃，
+        # 不再因 5 次重试把单次卡顿放大成 25 分钟的有效挂死。
+        max_attempts = 3
 
         # 截断自适应升档：思维链预算被压满导致 finish_reason=length 时，
         # 按升级系数放大预算立即重试一次，避免修复代码等长输出被截断
@@ -426,6 +473,7 @@ class OpenAICompatibleClient(BaseLLMClient):
                         messages=messages,
                         temperature=temp,
                         **self._completion_token_kwargs(tokens, budget_stage),
+                        **self._reasoning_effort_kwargs(),
                     ),
                     self._call_deadline,
                 )
@@ -506,19 +554,18 @@ class OpenAICompatibleClient(BaseLLMClient):
 
             except RateLimitError as e:
                 last_exception = e
-                # 429 专用：更多重试 + 更长退避（2s→4s→8s→16s→32s）
-                # 普通错误 3 次就放弃，但 429 是服务端说"稍等就好"，值得多等几次
-                print(f"[警告] 触发限流（第 {attempt}/5 次）: {e}")
+                # 429 专用退避（2s→4s→8s），次数与普通错误一致，均为 max_attempts
+                print(f"[警告] 触发限流（第 {attempt}/{max_attempts} 次）: {e}")
 
-                if attempt < 5:
-                    wait_time = min(2 ** attempt, 32) + random.uniform(0, 1)  # 加 0~1s 抖动防惊群
+                if attempt < max_attempts:
+                    wait_time = min(2 ** attempt, 8) + random.uniform(0, 1)  # 加 0~1s 抖动防惊群
                     print(f"  {wait_time:.1f}s 后重试...")
                     time.sleep(wait_time)
                     continue  # 跳过下面通用退避，走自己的长退避
 
-                # 429 耗尽 5 次，直接抛
+                # 429 耗尽重试，直接抛
                 raise RuntimeError(
-                    f"触发 API 限流，已重试 5 次仍未恢复。最后错误: {e}"
+                    f"触发 API 限流，已重试 {max_attempts} 次仍未恢复。最后错误: {e}"
                 ) from e
 
             except Exception as e:
@@ -561,6 +608,7 @@ class OpenAICompatibleClient(BaseLLMClient):
                 messages=messages,
                 temperature=temp,
                 **self._completion_token_kwargs(tokens),
+                **self._reasoning_effort_kwargs(),
                 stream=True,
             )
             for chunk in stream:

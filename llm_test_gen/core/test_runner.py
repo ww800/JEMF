@@ -22,16 +22,23 @@
 """
 
 import ast
+import logging
 import re
 import subprocess
 import sys
+import tempfile
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
 
 from config.config import get_settings
-from config.constants import TEST_FILE_PATTERN
+from core.code_sanitize import import_roots as _import_roots
+from core.code_sanitize import plain_import_aliases as _plain_import_aliases
+from core.code_sanitize import split_future_imports as _split_future_imports
+from core.code_sanitize import strip_real_module_target_imports as _strip_real_module_target_imports
+from core.subprocess_tree import run_capture
+
+logger = logging.getLogger(__name__)
 
 
 # ============================================================
@@ -118,34 +125,6 @@ def _module_level_names(code: str) -> list[str]:
     return names
 
 
-def _import_roots(code: str) -> set[str]:
-    """返回代码顶层 import 的模块根名（如 more_itertools）"""
-    try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        return set()
-    roots: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            roots.update(alias.name.split(".")[0] for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            roots.add(node.module.split(".")[0])
-    return roots
-
-
-def _plain_import_aliases(code: str) -> dict[str, str]:
-    """收集 `import X as alias` 的 alias → 模块名映射"""
-    try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        return {}
-    aliases: dict[str, str] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.asname:
-                    aliases[alias.asname] = alias.name
-    return aliases
 
 
 # ============================================================
@@ -163,8 +142,9 @@ class TestRunner:
         """
         初始化，从全局配置读取路径和参数。
         """
-        settings = get_settings()
-        self._outputs_dir: Path = settings.path.experiments_dir.parent  # outputs/ 目录
+        # 临时测试文件写系统临时目录，避免污染仓库工作区
+        # （outputs/ 是版本库目录，批量跑会堆上千个 test_temp_*.py）
+        self._outputs_dir: Path = Path(tempfile.mkdtemp(prefix="jemf_tests_"))
         self._python_executable: str = sys.executable  # 当前 Python 解释器路径
         self._cleanup: bool = True  # 执行后是否清理临时文件
 
@@ -190,32 +170,51 @@ class TestRunner:
         cmd = self._build_pytest_command(test_path)
 
         # 执行 pytest（强制捕获 stdout/stderr）
+        # 用进程树安全执行：超时会杀掉 pytest 及可能派生的 worker，
+        # 避免 worker 持有管道导致 communicate 永久阻塞
         try:
-            result = subprocess.run(
+            result = run_capture(
                 cmd,
-                capture_output=True,
-                text=True,
                 timeout=120,  # 单文件超时 2 分钟
                 cwd=str(test_path.parent),
+                text=True,
+                label="pytest",
             )
             stdout = result.stdout
             stderr = result.stderr
             return_code = result.returncode
 
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
+            # 超时取证路径：evidence_path 由 run_capture 在杀进程前落盘
+            evidence = getattr(exc, "evidence_path", None)
+            note = f"pytest 执行超时（120s）" + (f"；堆栈证据: {evidence}" if evidence else "")
             return TestRunResult(
                 passed=False,
                 raw_output="",
-                raw_stderr="pytest 执行超时（120s）",
+                raw_stderr=note,
                 return_code=-1,
+                # bug #24：run 级失败明细也要给路由/反馈留信号，否则只能 no_signal 终止
+                failures=[TestCaseFailure(
+                    test_name="(run-level)",
+                    error_type="Timeout",
+                    error_message=note,
+                    traceback_snippet="",
+                )],
             ).to_dict()
 
         except Exception as e:
+            note = f"pytest 调用异常: {type(e).__name__}: {e}"
             return TestRunResult(
                 passed=False,
                 raw_output="",
-                raw_stderr=f"pytest 调用异常: {type(e).__name__}: {e}",
+                raw_stderr=note,
                 return_code=-1,
+                failures=[TestCaseFailure(
+                    test_name="(run-level)",
+                    error_type="PytestError",
+                    error_message=note,
+                    traceback_snippet="",
+                )],
             ).to_dict()
 
         # 解析输出
@@ -256,9 +255,17 @@ class TestRunner:
             result = self.run_test_file(temp_path)
             return result
         finally:
-            # 清理临时文件
-            if self._cleanup and temp_path.exists():
-                temp_path.unlink()
+            # 清理临时文件：失败绝不允许影响任务结果
+            # （Windows 文件句柄未释放、杀软扫描、沙箱删除钩子都会让 unlink 抛异常，
+            #  从 finally 冒出去会把一个已经跑完的任务判成失败）
+            if self._cleanup:
+                try:
+                    if temp_path.exists():
+                        temp_path.unlink()
+                except OSError as exc:  # noqa: BLE001
+                    logger.debug(
+                        "临时测试文件清理失败（忽略）: %s (%s)", temp_path, exc
+                    )
 
     # --------------------------------------------------------
     # 辅助：拼接被测代码 + 绑定保护
@@ -275,6 +282,13 @@ class TestRunner:
         """
         target_body = target_code.rstrip()
         names = _module_level_names(target_body)
+        # 与 CoverageAnalyzer._prepare_test_code 同口径：剥离"从真实模块 import 被测符号"
+        # 的语句。否则 LLM 写 `from group_over_module import group_over`（幻觉模块）会在
+        # 收集阶段 ImportError → ER=0/MS=0，而覆盖率分析器侧已剥离 → SC/BC 照常统计，
+        # 造成同一轮测试 SC=1.0 但 ER=0 的口径分裂，好解被联合筛选误杀。
+        # target_name 传 "" 表示无独立 target 模块（被测代码已拼进本文件），不跳过任何 import。
+        if names:
+            test_code = _strip_real_module_target_imports(test_code, set(names), "")
         parts: list[str] = [target_body]
         restore: list[str] = []
 
@@ -284,7 +298,9 @@ class TestRunner:
             restore.append("globals().update(_JEMF_LOCAL_DEFS)")
 
         # 手工/上游测试常用 `import 包名 as 别名`（如 import more_itertools as mi）
-        roots = _import_roots(target_body)
+        # 也要看测试代码自己的 import：被测模块内部多用相对 import，
+        # 只看被测代码会把 `import pyparsing` 漏掉，覆盖率随之恒为 0。
+        roots = _import_roots(target_body) | _import_roots(test_code)
         aliases = {
             alias: module
             for alias, module in _plain_import_aliases(test_code).items()
@@ -293,16 +309,33 @@ class TestRunner:
             and alias != "pytest"
         }
         if aliases:
+            # 不能把 `import pyparsing as pp` 整个别名换成"本测试文件"：
+            # 本文件只内联了被测符号，pp.Word / ppc.alphanums 之类会全部消失。
+            # 正确做法是让别名仍指向真实包，只把被测符号逐个覆盖成内联副本。
             restore.append("import sys as _jemf_bind_sys")
-            for alias in aliases:
-                restore.append(
-                    f"globals()[{alias!r}] = _jemf_bind_sys.modules[__name__]"
+            names_repr = ", ".join(repr(n) for n in sorted(names))
+            for idx, (alias, module) in enumerate(aliases.items()):
+                var = f"_jemf_bind_mod_{idx}"
+                restore.extend(
+                    [
+                        f"{var} = _jemf_bind_sys.modules.get({module!r})",
+                        f"if {var} is not None:",
+                        f"    for _jemf_n in ({names_repr},):",
+                        f"        if hasattr(_jemf_bind_sys.modules[__name__], _jemf_n):",
+                        f"            setattr({var}, _jemf_n, getattr(_jemf_bind_sys.modules[__name__], _jemf_n))",
+                    ]
                 )
 
-        parts.append(test_code)
+        # future import 必须位于整个文件最前，否则用例自带
+        # `from __future__ import annotations` 时整文件 SyntaxError
+        futures, body_code = _split_future_imports(test_code)
+        parts.append(body_code)
         if restore:
             parts.append("\n".join(restore))
-        return "\n\n\n".join(parts)
+        merged = "\n\n\n".join(parts)
+        if futures:
+            merged = "\n".join(futures) + "\n\n" + merged
+        return merged
 
     # --------------------------------------------------------
     # 核心方法3：解析 pytest 输出文本
@@ -386,6 +419,45 @@ class TestRunner:
                 error_type=error_type,
                 error_message=error_message,
                 traceback_snippet=traceback_snippet,
+            ))
+
+        # --- 兜底：测试未通过却没有任何失败明细（bug #24，2026-11-18）---
+        # pytest 内部错误 / 0 用例收集 / 执行超时等场景下 stdout 没有
+        # "N failed" 摘要行，旧版直接返回空 failures —— 路由层只能看到
+        # passed=False 且无信号 → R4 terminate，把可修复的情况白白放弃
+        # （占旧路由 R4 终止的约 40%）。合成一条 run 级结构化失败，
+        # 让路由 / 反馈 / 诊断有信号可用；test_name 用 (run-level)，
+        # filter_failed_tests 按函数名剔除时不会误删任何用例。
+        if not result.passed and not result.failures and result.errors_count == 0:
+            stderr_text = (stderr or "").strip()
+            stdout_text = (stdout or "").strip()
+            if result.return_code == 5 or "no tests ran" in stdout_text:
+                error_type = "CollectionError"
+                message = "pytest 未收集到任何用例（no tests ran）"
+            elif (
+                result.return_code < 0
+                or "timeout" in stderr_text.lower()
+                or "超时" in stderr_text
+            ):
+                error_type = "Timeout"
+                message = (
+                    stderr_text.splitlines()[-1] if stderr_text else "pytest 执行超时"
+                )
+            else:
+                error_type = "PytestError"
+                # 注意：空串 splitlines() 返回 []，直接 [-1] 会越界（seed 7 批次的教训）
+                stderr_lines = stderr_text.splitlines()
+                stdout_lines = stdout_text.splitlines()
+                message = (
+                    (stderr_lines[-1] if stderr_lines else "")
+                    or (stdout_lines[-1] if stdout_lines else "")
+                    or f"pytest 退出码 {result.return_code} 但无摘要输出"
+                )
+            result.failures.append(TestCaseFailure(
+                test_name="(run-level)",
+                error_type=error_type,
+                error_message=message,
+                traceback_snippet="",
             ))
 
         return result.to_dict()
