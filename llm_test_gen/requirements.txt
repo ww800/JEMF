@@ -13,6 +13,9 @@ pynguin==0.48.0
 ollama>=0.1.0
 # OpenAI 兼容 SDK（Ollama / DeepSeek / 火山方舟 Ark 等均通过此 SDK 接入）
 openai>=1.0.0
+# httpx：modules/llm_client.py 直接用 httpx.Timeout 配置请求超时。
+# openai 虽间接依赖 httpx，但代码是显式 import，故在此显式声明避免版本漂移。
+httpx>=0.24.0
 
 # 配置管理与数据验证
 pydantic>=2.0.0
