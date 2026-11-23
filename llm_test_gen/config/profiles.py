@@ -191,6 +191,9 @@ PROFILES: Dict[str, ProfileConfig] = {
         measure_hallucination=False,
         token_cost_zero=True,
         score_weights=dict(UNIFIED_SCORE_WEIGHTS),
+        # 复杂样本上 Pynguin 启动/fork worker 可能超过默认 300s（实测 dft 卡满 300s）；
+        # 按上机清单建议放宽到 900s，避免基线因工具超时而非方法原因失败。
+        pynguin_timeout_seconds=900,
     ),
     "B4": ProfileConfig(
         config_name="B4",
