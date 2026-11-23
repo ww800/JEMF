@@ -285,6 +285,14 @@ def run_capture(
             pass
         out_data, err_data = _drain()
         _close_files()
+        # 与正常结束路径保持一致：text=True 时把部分输出解码为 str，
+        # 否则保持 bytes。_drain() 读的是二进制临时文件，恒返回 bytes，
+        # 超时分支原先用 str 直接拼接会抛 "can't concat str to bytes"，
+        # 掩盖真正的 TimeoutExpired（B3 Pynguin 超时实测触发）。
+        if text:
+            encoding = locale.getpreferredencoding(False)
+            out_data = out_data.decode(encoding, errors="replace")
+            err_data = err_data.decode(encoding, errors="replace")
 
         # 把"卡在哪"的线索塞进 TimeoutExpired：调用方的 except 分支即使只打印
         # exception 也能看到证据路径与子进程栈尾部，不用再去翻日志目录。
