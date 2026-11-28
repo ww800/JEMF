@@ -9,11 +9,14 @@
 #   COMPLEXITY=complex CONC=12 bash deploy/run_batch.sh
 #   SEED=42,2024,2025 CONC=8 bash deploy/run_batch.sh  # 多种子（逗号分隔）
 #   PROBE_FILE=none CONC=4 bash deploy/run_batch.sh     # 忽略探测结果，手动指定并发
+#   BATCH=qwenplus_full bash deploy/run_batch.sh         # 固定批次名，跨天续跑目录不变
 #
 # 说明：
 #   - 依赖 .done 断点续跑：中断后重跑本脚本即可，已完成任务自动跳过
 #   - 每轮外层 timeout 防挂死；轮次之间自动重启，直到不再有进展
 #   - 日志写入 outputs/logs/batch_*.log（不要用 tee，断连会连带杀死进程）
+#   - BATCH：可选。设置后导出为 JEMF_RUN_BATCH，run_id 用固定批次名替代当天日期，
+#     避免跨零点重跑时新建 run 目录、断点失效；不设置则沿用旧行为（当天日期）。
 # ============================================================
 set -uo pipefail
 
@@ -28,6 +31,13 @@ ROUND_TIMEOUT="${ROUND_TIMEOUT:-6h}"
 MAX_ROUNDS="${MAX_ROUNDS:-100}"
 CSV="${CSV:-outputs/reports/batch_summary.csv}"
 PROBE_FILE="${PROBE_FILE:-outputs/reports/concurrency_probe.json}"
+
+# 固定批次名：设置 BATCH 则导出给 run_experiment.py 的 build_run_id，
+# 让整批实验始终落在同一个 run 目录；不设置则保持默认（当天日期），完全向后兼容。
+BATCH="${BATCH:-}"
+if [ -n "$BATCH" ]; then
+  export JEMF_RUN_BATCH="$BATCH"
+fi
 
 # 并发档位：显式 CONC 优先；否则读并发探测结果；都没有则用保守默认 4。
 # 并发上限因平台/账号/网络而异，实测探测（scripts/probe_concurrency.py）优于写死。
@@ -66,7 +76,7 @@ else
 fi
 
 echo "[batch] 启动时间 $(date '+%F %T')" | tee -a "$LOG"
-echo "[batch] 配置=$CONFIGS 复杂度=${COMPLEXITY:-all} 样本数=$LIMIT 种子=$SEED 并发=$CONC（探测文件=$PROBE_FILE）" | tee -a "$LOG"
+echo "[batch] 配置=$CONFIGS 复杂度=${COMPLEXITY:-all} 样本数=$LIMIT 种子=$SEED 并发=$CONC（探测文件=$PROBE_FILE）批次=${BATCH:-默认日期}" | tee -a "$LOG"
 echo "[batch] 日志: $ROOT/$LOG" | tee -a "$LOG"
 
 prev_done=-1

@@ -499,7 +499,25 @@ def _print_summary(rows: list[dict]) -> None:
         )
 
 
+def _csv_row_key(row: dict) -> tuple:
+    """汇总 CSV 的样本主键：config + seed + sample_id（均转字符串以便跨读写对齐）。"""
+    return (
+        str(row.get("config", "")),
+        str(row.get("seed", "")),
+        str(row.get("sample_id", "")),
+    )
+
+
 def _write_summary_csv(rows: list[dict], output: Optional[str]) -> Path:
+    """
+    写入（累积合并）汇总 CSV。
+
+    背景（2026-11-28）：run_batch.sh 多轮循环每轮都用同一个 --output-csv 调用本脚本，
+    旧实现每轮 open("w") 覆盖，跑完只剩最后一轮视图（我们全量跑完时 CSV 只剩 B9/B10，
+    论文数据被迫改从 samples/*.json 重建）。改为按样本主键累积合并：
+    读回已存在的 CSV 行，与本次 rows 合并，主键相同的新行覆盖旧行，写回全部。
+    这样断点续跑/多轮跑批不会再丢历史轮次数据。
+    """
     settings = get_settings()
     if output:
         path = Path(output)
@@ -509,11 +527,27 @@ def _write_summary_csv(rows: list[dict], output: Optional[str]) -> Path:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         path = settings.path.reports_dir / f"experiment_summary_{stamp}.csv"
     path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 去重合并：先载入已有行，再用本次结果按主键覆盖/追加
+    merged: dict[tuple, dict] = {}
+    if path.exists():
+        try:
+            with path.open("r", encoding="utf-8", newline="") as handle:
+                for old in csv.DictReader(handle):
+                    merged[_csv_row_key(old)] = {
+                        key: old.get(key, "") for key in SUMMARY_FIELDS
+                    }
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("读取已有汇总 CSV 失败，将只写本轮数据 %s: %s", path, exc)
+            merged = {}
+    for row in rows:
+        merged[_csv_row_key(row)] = {key: row.get(key, "") for key in SUMMARY_FIELDS}
+
     with path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=SUMMARY_FIELDS)
         writer.writeheader()
-        for row in rows:
-            writer.writerow({key: row.get(key, "") for key in SUMMARY_FIELDS})
+        for key in sorted(merged):
+            writer.writerow(merged[key])
     return path
 
 

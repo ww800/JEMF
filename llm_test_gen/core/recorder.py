@@ -14,6 +14,7 @@ run_id 由「日期_配置名_种子」组合生成，例如 `2026-11-06_B5_42`�
 from __future__ import annotations
 
 import json
+import os
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -53,9 +54,10 @@ class Recorder:
         seed: int,
         date: str | None = None,
         model_name: str | None = None,
+        batch_name: str | None = None,
     ) -> str:
         """
-        生成 run_id：日期_配置名_种子[_模型标识]。
+        生成 run_id：日期/批次_配置名_种子[_模型标识]。
 
         参数:
             config_name: 实验配置名（如 B5 / B6）
@@ -63,12 +65,22 @@ class Recorder:
             date: 日期字符串，默认当天（YYYY-MM-DD）
             model_name: 模型名；提供时追加模型标识，避免换基座后
                 同一 config+seed 被断点续跑误判为"已完成"而跳过
+            batch_name: 固定批次名（可复现性用）。跨天重跑时若用当天日期会
+                新建目录、断点失效；传固定批次名（如 "qwenplus_full"）即可
+                让整批实验始终落在同一个 run 目录。也可通过环境变量
+                JEMF_RUN_BATCH 指定；优先级：batch_name > 环境变量 > date > 当天。
 
         说明:
             不传 model_name 时保持旧格式（日期_配置_种子），
             仅供不依赖模型的 B3/B4 与离线验证脚本使用。
+            默认（不传 batch_name 且无环境变量）行为与旧版完全一致。
         """
-        day = date or datetime.now().strftime("%Y-%m-%d")
+        if batch_name is None:
+            batch_name = os.environ.get("JEMF_RUN_BATCH") or None
+        if batch_name:
+            day = safe_filename(batch_name)
+        else:
+            day = date or datetime.now().strftime("%Y-%m-%d")
         base = f"{day}_{safe_filename(config_name)}_{seed}"
         if model_name:
             return f"{base}_{safe_filename(model_name)}"

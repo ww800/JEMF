@@ -2,7 +2,16 @@
 
 基于大模型反馈闭环的 Python 单元测试自动生成与评估工具：自动生成测试 → 执行验证 → 双通道反馈精化（执行反馈 / 变异反馈）→ 幻觉过滤 → 覆盖—变异—规模联合筛选。
 
-项目按《实验步骤_最终版》的 **67 步**流程推进，当前已完成 **步骤 1～59**（阶段一～五全部完成，阶段六 56～59 代码完成）：8 组基线 + 2 组消融（B9/B10）可在统一入口下运行，评测集已基于 6 个真实开源项目构建（120 主选 + 18 备用）。中期检验（432 任务 = B5～B10 × 24 样本 × 3 种子）已跑完两轮，第二轮为修复后代码的重跑；**唯一权威结果为 `outputs/reports/rerun_1121_detail_check.csv` 与 `equivalence_rerun_1121*.md`**（completed-only、3 种子均值、Δ=0.05），旧的 `mid432_detail.csv` / `equivalence_mid432.md` 因含 failed 污染已作废。**当前主模型为 MiniMax-M3.1-Flash**（WorkBuddy 积分通道本地代理，OpenAI 兼容协议，low 推理档；早期链路自检曾用本地 `qwen2.5-coder:3b`，非论文数据）；步骤 49 全量 120×8×3 尚未执行，步骤 55 论文填充待定，步骤 60（mutmut 交叉验证）暂缓。
+项目按《实验步骤_最终版》的 **67 步**流程推进，当前已完成 **步骤 1～59**（阶段一～五全部完成，阶段六 56～59 代码完成）：8 组基线 + 2 组消融（B9/B10）可在统一入口下运行，评测集已基于 6 个真实开源项目构建（120 主选 + 18 备用）。
+
+**论文数据已全部跑完（2026-11-28），共两个基座，无第三个模型**：
+
+- **`qwen-plus`**（阿里云百炼 OpenAI 兼容端点，关思考 `LLM_THINKING_BUDGET=0`）——三层全量（简单+中等+复杂）120 样本 × 10 配置（B1～B8 + B9/B10 消融，其中 B3/B4 不调 LLM）× 3 种子，**论文主表数据源**；
+- **`minimax-m3.1-flash`**（WorkBuddy 积分通道本地代理）——简单层 + 复杂层 × 3 种子，**跨基座稳健性验证**（无中等层）。
+
+早期 `qwen2.5-coder:3b` 仅用于链路自检，非论文数据。步骤 60（mutmut 交叉验证）暂缓。
+
+**复现权威口径**：论文全部 p 值的唯一来源是 `scripts/stats_official.py` → `outputs/reports/significance_official.csv`（逐种子 `(sample_id, seed)` 配对、completed-only、含 HR、Wilcoxon + Cliff's δ + Holm-Bonferroni）；样本级取数一律走 `outputs/runs/<run_id>/samples/*.json`（不是 `records.jsonl`，那是轮次级；也不是汇总 CSV，多轮跑批下它可能只含最后一轮视图）。详见下方 [论文数据复现](#论文数据复现审稿人向2026-11-28)。旧的 `mid432_*` / `rerun_1121_*` 为历史中期检验，非论文主表口径，勿引。
 
 ## 完成度总览
 
@@ -12,10 +21,10 @@
 | 二　核心能力模块 | 9～32 | ✅ 完成（解析 9-11 / Prompt 12-14 / 执行反馈 15-19 / 变异反馈 20-24 / 幻觉过滤 25-29 / 联合筛选 30-32） |
 | 三　流程整合与 8 组基线 | 33～42 | ✅ 完成（主流程状态机 + R1～R4 路由 + B1～B8 + 统一编排入口） |
 | 四　评测集构建 | 43～47 | ✅ 完成（项目初选 → 可行性验证 → 方法提取 → 分层抽样 120 → 真值标注草案） |
-| 五　全量实验与统计 | 48～54 | ✅ 代码完成（缺陷集 / 批量开关 / 汇总 / 检验 / 成本）；49 全量运行待执行 |
-| 五　论文结果填充 | 55 | 🚧 待真实数据 |
+| 五　全量实验与统计 | 48～54 | ✅ 完成（缺陷集 / 批量开关 / 汇总 / 检验 / 成本）；49 全量已跑完（qwen-plus 三层 3 种子 + minimax 两层 3 种子） |
+| 五　论文结果填充 | 55 | ✅ 完成（表 3～7 已按 qwen-plus 主表填充；正式统计见 `stats_official.py`） |
 | 六　消融与交叉验证 | 56～59 | ✅ 代码完成（B9/B10 消融 / 贡献分解 / α 敏感性）；60 暂缓，61 待数据 |
-| 七　成果输出与合规 | 62～67 | 🚧 待实现 |
+| 七　成果输出与合规 | 62～67 | 🚧 待实现（论文初稿 / 英文稿 / 图 1 / 投稿信 / 自查清单已备，见仓库根） |
 
 > 步骤编号以 `e:\files\llm-test-generator\实验步骤_最终版.md` 为准，本文档统一使用该编号。
 
@@ -153,11 +162,13 @@ llm_test_gen/
 # 1. 安装依赖
 pip install -r requirements.txt
 
-# 2. 配置（在 llm_test_gen/ 目录下创建 .env；当前主模型为 MiniMax-M3.1-Flash，走本地积分代理）
-# 先启动代理：cd wb_llm_proxy && node proxy.js
-LLM_BASE_URL=http://127.0.0.1:8756/v1
-LLM_API_KEY=workbuddy-local-proxy
-LLM_MODEL_NAME=minimax-m3.1-flash
+# 2. 配置（在 llm_test_gen/ 目录下创建 .env；论文主表用 qwen-plus，见下方配置示例）
+#    密钥不要写进仓库，只放本地 .env（已被 .gitignore 忽略）
+LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+LLM_API_KEY=<你的阿里云百炼按量付费 key>
+LLM_MODEL_NAME=qwen-plus
+LLM_THINKING_BUDGET=0          # 关思考：论文主表口径
+# LLM_REASONING_EFFORT=low     # 关思考时注释掉，不要下发
 
 # 3. 运行最小闭环（务必在 llm_test_gen/ 目录内运行）
 cd llm_test_gen
@@ -178,18 +189,26 @@ python -m main
 | `outputs/dataset/` | ❌ | 评测集（`eval_set_120.csv` / `inventory.csv` / `projects.json`） | 由 `build_dataset` 生成 |
 | `outputs/runs/`、`outputs/reports/`、`outputs/cache/` | ❌ | 运行记录、汇总报告、LLM 响应缓存 | 运行后生成；跨机器迁移时按需拷贝 |
 
-配置示例（当前实际运行：MiniMax-M3.1-Flash，经 WorkBuddy 积分通道本地代理，OpenAI 兼容协议；全部参数在 `.env`，不改代码）：
+配置示例（全部参数在 `.env`，不改代码）。**论文主表 = qwen-plus 关思考**；MiniMax 配置为跨基座验证的历史口径，一并保留供复现：
 
 ```bash
-LLM_BASE_URL=http://127.0.0.1:8756/v1
-LLM_API_KEY=workbuddy-local-proxy
-LLM_MODEL_NAME=minimax-m3.1-flash
-LLM_REASONING_EFFORT=low
-LLM_MAX_TOKEN_BUDGET=90000
-LLM_THINKING_BUDGET=16000
+# ---- 论文主表：qwen-plus（阿里云百炼，关思考）----
+LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+LLM_API_KEY=<你的阿里云百炼按量付费 key>
+LLM_MODEL_NAME=qwen-plus
+LLM_THINKING_BUDGET=0
+# LLM_REASONING_EFFORT=low    # 关思考时注释掉
 LLM_TIMEOUT=600
 LLM_CALL_DEADLINE=300
 LLM_ENABLE_RESPONSE_CACHE=false
+
+# ---- 跨基座验证：MiniMax-M3.1-Flash（WorkBuddy 积分通道本地代理，历史口径）----
+# 需先启动代理：cd wb_llm_proxy && node proxy.js
+# LLM_BASE_URL=http://127.0.0.1:8756/v1
+# LLM_API_KEY=<本地代理 key>
+# LLM_MODEL_NAME=minimax-m3.1-flash
+# LLM_REASONING_EFFORT=low
+# LLM_THINKING_BUDGET=16000
 ```
 
 #### 迁移到 Linux 服务器
@@ -266,7 +285,8 @@ python -m scripts.run_experiment --config B1 --samples samples.csv --dry-run
 - 八组共用同一评测集、同一模型、同一种子、同一指标函数、同一变异体池
 - **多轮择优统一采用四指标等权（SC/BC/ER/MS 各 0.25）**，不因组而异
 - 结果按样本落盘并汇总为 CSV，支持断点续跑与 `--force` 强制重跑
-- `run_id` 追加模型标识（如 `2026-11-21_B8_42_minimax-m3.1-flash`），汇总 CSV 增加 `model` 列；换基座后不会因同名 run 被断点续跑误判为「已完成」
+- `run_id` 追加模型标识（如 `2026-11-27_B8_42_qwen-plus`），汇总 CSV 增加 `model` 列；换基座后不会因同名 run 被断点续跑误判为「已完成」
+- **`run_id` 首段默认是当天日期，跨零点重跑会新建目录、断点失效**。跑跨天/多轮长任务时建议设固定批次名：`export JEMF_RUN_BATCH=qwenplus_full`（或用 `deploy/run_batch.sh` 的 `BATCH=qwenplus_full`），run_id 首段变为该批次名（如 `qwenplus_full_B8_42_qwen-plus`），整批实验始终落在同一目录。不设置则完全保持旧行为（当天日期）。优先级：显式 `batch_name` 参数 > 环境变量 > 显式 `date` > 当天日期
 
 ### 单方法全链路冒烟（步骤 1～47）
 
@@ -399,6 +419,8 @@ python -m scripts.run_experiment --config B8 --include-backup   # 含 18 个备�
 
 - `--samples` 缺省指向 `outputs/dataset/eval_set_120.csv`，自动按 file 列从 `data/projects/` 提取被测方法源码
 - 每次运行写 `outputs/experiments/<run_id>/manifest.json`（模型名 / 配置 / 种子 / 筛选条件）与 `failures.csv`（按 fail_reason 分类）；失败不中断整体，断点续跑跳过已完成任务
+- **`--output-csv` 是累积合并写**（2026-11-28 修复）：`run_batch.sh` 多轮循环每轮复用同一个 CSV，脚本按样本主键 `(config, seed, sample_id)` 读回旧行 + 合并本轮结果再写回，主键相同的新行覆盖旧行。因此**跑完的 CSV 含全部轮次**，不会再出现"只剩最后一轮视图"的残缺文件（旧版每轮 `open("w")` 覆盖，曾导致全量 CSV 只剩 B9/B10）
+- 跨天/多轮长任务配合 `BATCH=<固定批次名> bash deploy/run_batch.sh` 固定 run 目录，避免断点失效（见上一条 run_id 说明）
 
 ### 统计与成本分析（步骤 50～54）
 
@@ -444,6 +466,76 @@ EXP_* 开关（`config/experiment.py`，`.env` 可覆盖）：
 | `EXP_LOC_SMALL_MAX` / `EXP_LOC_MEDIUM_MAX` | `10` / `25` | loc 分组边界 |
 | `EXP_DEFECTS_DIR` | `outputs/defects` | 缺陷集目录 |
 | `EXP_REPORTS_DIR` | `outputs/reports` | 报告目录 |
+
+## 论文数据复现（审稿人向，2026-11-28）
+
+本节给出论文表 3～7 与全部显著性检验的**完整可复现路径**。论文只用了两个基座，无第三个模型、未跑辅助模型。
+
+### 1. 数据版图（唯一口径）
+
+| 基座 | 端点 | 层 | 配置 | 种子 | 角色 |
+|---|---|---|---|---|---|
+| `qwen-plus` | 阿里云百炼 compatible-mode，关思考 | 简单 + 中等 + 复杂 | B1～B8 + B9/B10（B3/B4 不调 LLM） | 42, 2024, 2025 | **论文主表**（表 3～7、全部 p 值） |
+| `minimax-m3.1-flash` | WorkBuddy 积分通道本地代理 | 简单 + 复杂（无中等层） | 同上 | 42, 2024, 2025 | 跨基座稳健性验证（HR 主柱降幅 59% vs 60%） |
+
+- run 目录：`outputs/runs/<run_id>/`，模型靠目录名后缀 `_qwen-plus` / `_minimax-m3.1-flash` + 日期区分。
+- **样本级权威数据 = `outputs/runs/<run_id>/samples/*.json`**（每个 run 目录 120 个样本级 JSON，含 `final_metrics` 与 `sample.complexity_level`）。
+- ⚠️ 不要用 `records.jsonl` 取数——那是**轮次级**（一个任务多轮 = 多行，B8 有 1383 行 ≠ 360）；也不要直接信汇总 CSV——多轮跑批下旧版会只剩最后一轮视图（现已修复为累积合并，见上节）。
+
+### 2. 环境
+
+Python 3.10（Pynguin 0.48.0 要求），项目内 `.venv`：
+
+```bash
+python3.10 -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+```
+
+`.env` 按上方"论文主表：qwen-plus"配置填写（端点 / 按量付费 key / 模型名 / 关思考）。密钥只放本地，不进仓库。
+
+### 3. 冒烟验收（先跑这个，不产出论文数据）
+
+```bash
+# 配置自检 + 单连通性探测（零依赖，不消耗论文数据）
+python scripts/smoke_check_qwenplus.py
+# 全量数据六项验证（拉回 CSV 后跑：配置/种子分布、model 列、指标范围、失败率、HR 主柱配对检验）
+python scripts/verify_qwen_full.py outputs/reports/full_all_qwenplus_seed42-2024-2025.csv
+```
+
+### 4. 全量命令（复现论文数据）
+
+```bash
+CONFIGS=all LIMIT=0 COMPLEXITY=all SEED=42,2024,2025 CONC=8 \
+BATCH=qwenplus_full \
+CSV=outputs/reports/full_all_qwenplus_seed42-2024-2025.csv \
+nohup bash deploy/run_batch.sh > outputs/logs/nohup_qwenplus.out 2>&1 &
+```
+
+- `BATCH=qwenplus_full`：固定批次名，跨天续跑不新建目录、断点不失效；
+- `CSV=...`：多轮累积合并写，跑完即全量视图（不再只剩最后一轮）；
+- 断点续跑：中断后原样重跑本命令，已完成任务自动跳过（`.done` 标记）；传输层故障的失败标记会自动撤回重试。
+
+### 5. 统计（论文 p 值的唯一来源）
+
+```bash
+python scripts/stats_official.py
+# 产物：outputs/reports/significance_official.csv（48 项检验）
+#       outputs/reports/table3_qwenplus.csv（表 3 数据源，completed 均值 ± 标准差）
+```
+
+口径（已固定，勿改）：逐种子 `(sample_id, seed)` 配对、仅 `status=completed`、指标含 SC/BC/ER/MS/HR/TC、Wilcoxon 符号秩双侧（正态近似 + tie 校正）+ Cliff's δ + Holm-Bonferroni（α=0.05）。校验用 `scipy.stats.wilcoxon` 交叉核对，HR 主柱 7 组 p 值一致。详见仓库根的 `统计核对报告_1128.md`。
+
+### 6. 论文产物索引（仓库根，不进代码目录）
+
+| 文件 | 用途 |
+|---|---|
+| `融合执行反馈与变异反馈的大模型单元测试生成方法_论文初稿.md` | 中文原稿（存档，未改动） |
+| `论文_二区投稿稿.md` | 中文投稿工作稿（表 1～7、图 1、参考文献 21 条） |
+| `JEMF_paper_SCI.md` | 英文投稿稿（英文学术重构） |
+| `JEMF_framework_fig1.svg` | 图 1 矢量源 |
+| `统计核对报告_1128.md` | 统计口径与结果可复核记录 |
+| `投稿前自查清单.md` / `投稿信_CoverLetter模板.md` | 投稿素材 |
 
 ## 配置说明
 
@@ -790,7 +882,7 @@ evaluator = MetricEvaluator()      # 八组共用同一指标计算
 
 ## 后续阶段规划
 
-- 步骤 49：执行全量批量运行（代码与开关就绪，模型选定后一键跑；里程碑 M4）
-- 步骤 55：论文结果章节填充（待真实数据；里程碑 M5）
-- 步骤 61：多基座稳定性（换模型重跑，无新代码，待经费）
-- 步骤 62～67：Demo、图表、开源仓库、论文整合与投稿自查（里程碑 M6）
+- ~~步骤 49：全量批量运行~~ ✅ 已完成（qwen-plus 三层 + minimax 两层，各 3 种子）
+- ~~步骤 55：论文结果章节填充~~ ✅ 已完成（表 3～7 已填，正式统计见 `stats_official.py`）
+- ~~步骤 61：多基座稳定性~~ ✅ 已完成两基座（qwen-plus + minimax，HR 主柱降幅 59% vs 60% 一致）；第三个基座仅作为审稿返修时的可选补充，当前不跑
+- 步骤 62～67：Demo、图表、开源仓库、论文整合与投稿自查（论文初稿 / 英文稿 / 图 1 / 投稿信 / 自查清单已备于仓库根，剩余仅基金 / 作者 / 仓库地址等需作者本人填写的素材）
