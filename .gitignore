@@ -65,3 +65,16 @@ llm_test_gen/.workbuddy/
 
 # Trae 积分桥接代理（临时实验，含解密 token，已废弃）
 llm_test_gen/trae_llm_proxy/
+
+# WorkBuddy 项目态目录（git 根下也有一个，含 memory/归档，不入库）
+.workbuddy/
+
+# 本地数据分析残留：解压目录与压缩包（体积大、可重建，不入库）
+_restore_1128/
+llm_test_gen/_restore_1128/
+*.tar.gz
+
+# 本地准备/过程文档（冒烟与统计草稿，非仓库交付物）
+llm_test_gen/deploy/env_qwenplus_模板.md
+# 旧版临时统计脚本（已被 stats_official.py 取代，避免两套口径混淆）
+llm_test_gen/scripts/stats_full_csv.py
