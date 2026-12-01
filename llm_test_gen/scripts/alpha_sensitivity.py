@@ -37,8 +37,9 @@ from typing import Any, Optional
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-# Windows spawn：子进程内强制串行变异执行，避免与样本级并行嵌套
-os.environ.setdefault("MUTATION_PARALLEL_WORKERS", "1")
+# 变异执行 worker 数由 --mut-workers 在 main() 中设置：
+#   Linux 默认不设（mutation_tester 自动用 cpu-1，服务器 8 核即 7 worker）
+#   Windows 默认强制 1（spawn 开销 + 避免与样本级并行嵌套）
 
 
 def split_test_units(code: str) -> tuple[str, list[tuple[str, str]]]:
@@ -189,7 +190,16 @@ def main() -> int:
     p.add_argument("--workers", type=int, default=6, help="并行进程数（进程内并行，Windows 下建议 1）")
     p.add_argument("--shard", type=int, default=1, help="分片数（多进程独立运行，共 shard 片）")
     p.add_argument("--shard-id", type=int, default=0, help="当前分片编号（0..shard-1）")
+    p.add_argument("--mut-workers", type=int, default=0,
+                   help="单个样本内变异执行的并行 worker 数；0=自动（Linux 用 cpu-1，Windows 用 1）")
     args = p.parse_args()
+
+    # 变异执行并行度：显式指定优先；否则 Linux 自动（cpu-1），Windows 强制 1
+    if args.mut_workers > 0:
+        os.environ["MUTATION_PARALLEL_WORKERS"] = str(args.mut_workers)
+    elif sys.platform.startswith("win"):
+        os.environ["MUTATION_PARALLEL_WORKERS"] = "1"
+    # Linux 且不指定：不设该变量，让 mutation_tester 自动用 cpu-1
 
     runs = Path(args.runs)
     projects = Path(args.projects)
