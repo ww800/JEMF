@@ -442,7 +442,8 @@ python -m scripts.run_experiment --config B9 --limit 20
 python -m scripts.run_experiment --config B10 --limit 20
 
 # 贡献分解：B8 相对 B7 的增益拆为 HF / 联合筛选 / 调度三块
-python -m scripts.contribution_decomp
+# 主表口径必须显式指定基座与日期，否则会跨基座混算（bug #2026-12-01 已修）
+python -m scripts.contribution_decomp --model qwen-plus --date 2026-11-27
 
 # α 敏感性扫描（同一样本 × α∈{0.2..0.6}，子进程隔离 RUNS_DIR）
 python -m scripts.run_sensitivity --limit 5 --dry-run
@@ -454,6 +455,8 @@ python -m scripts.run_sensitivity --hard-error-set "SyntaxError,ImportError" --d
 
 - **B9 / B10 派生自 B8**：B9 仅 `enable_filter=False`，B10 仅 `enable_joint_selection=False`，其余开关与 B8 一致；`primary_comparison=False`，自动排除在主对比显著性检验之外
 - 贡献分解口径：`total_gain = MS_B8 − MS_B7`；`hf = MS_B8 − MS_B9`；`selection = MS_B8 − MS_B10`；`routing = total_gain − hf − selection`（残差归因于调度/双反馈协同，论文需说明为加减分解的近似归因）
+- 百分比分母为 B8 水平而非 `total_gain`：后者接近 0 时会产生 −542% 一类无意义的数值。对 HR/TC 这类越低越好的指标，贡献为负表示 B8 更优；对 MS/SC 越高越好的指标，贡献为负表示消融版本更优（如 MS 的 `hf_contrib=-0.034`，因关过滤的 B9 保留了少量能杀变异体的测试，与论文 4.5 节"幻觉过滤有代价"的定性结论一致）
+- 必须传 `--model` 与 `--date` 限定单基座单批次；不传时脚本会警告"多个基座混合分解不可解释"。修复前曾把 11-20~11-25 的 minimax 与 11-27 的 qwen 混算（4787 条），修复后主表口径为 2350 条
 - α 扫描通过子进程设 `SELECT_ALPHA` 环境变量实现，各 α 记录分到 `outputs/runs_sensitivity/alpha_<α>/` 隔离，避免 run_id 冲突
 
 EXP_* 开关（`config/experiment.py`，`.env` 可覆盖）：

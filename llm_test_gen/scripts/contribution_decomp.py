@@ -13,6 +13,11 @@ TC（token 成本）与用例数（num_tests）做同样的加减分解。
 口径：
 - 仅 status=completed 的样本；
 - 每方法取 3 种子均值（与 statistical_tests.build_paired_means 一致）；
+- 主表口径必须显式传 --model qwen-plus --date 2026-11-27，否则会跨基座混算；
+- 百分比分母为 B8 水平（非 total_gain），避免总增益接近 0 时数值爆炸；
+- 对 MS/SC 这类越高越好的指标贡献为负表示消融版本更优；对 HR/TC 这类
+  越低越好的指标贡献为负表示 B8 更优，需在解读时按指标方向说明；
+- routing_contrib 是残差项，含 HF 与筛选的交互效应，仅为加减分解的近似归因；
 - 若 B9/B10 数据缺失，对应贡献记 NaN，note 列说明，不伪造。
 
 输出 outputs/reports/contribution_decomposition.csv，列：
@@ -54,9 +59,17 @@ _DEFAULT_SEEDS = (42, 2024, 2025)
 # ============================================================
 # 1. 记录加载（复用 aggregate_results 的扁平结构，额外抽取 num_tests）
 # ============================================================
-def _load_completed_rows(runs_dir: Path, seeds: Optional[Sequence[int]] = None) -> List[dict]:
+def _load_completed_rows(
+    runs_dir: Path,
+    seeds: Optional[Sequence[int]] = None,
+    model: Optional[str] = None,
+    date: Optional[str] = None,
+) -> List[dict]:
     """
-    扫描 runs_dir 下全部 samples/*.json，仅保留 status=completed 的样本。
+    扫描 runs_dir 下 samples/*.json，仅保留 status=completed 的样本。
+
+    model/date 用于限定基座与批次：不指定时扫描全部 run（可能混入多基座数据，
+    此时输出 note 会提示）。主表口径应显式传 --model qwen-plus --date 2026-11-27。
 
     返回字段: config, sample_id, seed, MS, TC, num_tests
     """
@@ -65,9 +78,19 @@ def _load_completed_rows(runs_dir: Path, seeds: Optional[Sequence[int]] = None) 
         logger.warning("runs 目录不存在: %s", runs_dir)
         return rows
     seed_set = {int(s) for s in seeds} if seeds else None
+    matched_models: set[str] = set()
     for run_dir in sorted(runs_dir.iterdir()):
         if not run_dir.is_dir():
             continue
+        run_name = run_dir.name
+        if date and not run_name.startswith(f"{date}_"):
+            continue
+        # run 目录名格式：<date>_<config>_<seed>[_<model>]
+        model_in_run = "_".join(run_name.split("_")[3:]) if len(run_name.split("_")) >= 4 else ""
+        if model and model not in run_name:
+            continue
+        if model_in_run:
+            matched_models.add(model_in_run)
         samples_dir = run_dir / "samples"
         if not samples_dir.is_dir():
             continue
@@ -98,6 +121,11 @@ def _load_completed_rows(runs_dir: Path, seeds: Optional[Sequence[int]] = None) 
                 "TC": float(metrics.get("token_cost", 0) or 0),
                 "num_tests": float(passed + failed + xfailed),
             })
+    if len(matched_models) > 1:
+        logger.warning(
+            "run 目录含多个基座 %s；跨基座混合分解不可解释，建议指定 --model",
+            sorted(matched_models),
+        )
     return rows
 
 
@@ -179,9 +207,11 @@ def decompose(paired: Dict[Tuple[str, str], Dict[str, float]]) -> List[dict]:
         else:
             routing = total_gain - hf - sel
 
-        hf_pct = _safe_pct(hf, total_gain)
-        sel_pct = _safe_pct(sel, total_gain)
-        routing_pct = _safe_pct(routing, total_gain)
+        # 百分比以「贡献项 / B8 水平」为分母，避免 total_gain 接近 0 时爆炸；
+        # 对 HR/TC 这类越低越好的指标，贡献与比值为负表示 B8 更优（方向相反）。
+        hf_pct = _safe_pct(hf, v8)
+        sel_pct = _safe_pct(sel, v8)
+        routing_pct = _safe_pct(routing, v8)
 
         records.append({
             "metric": metric,
@@ -208,9 +238,11 @@ def run_decomposition(
     runs_dir: Path,
     output_csv: Path,
     seeds: Optional[Sequence[int]] = None,
+    model: Optional[str] = None,
+    date: Optional[str] = None,
 ) -> dict:
     """执行贡献分解并落盘，返回统计信息"""
-    rows = _load_completed_rows(runs_dir, seeds=seeds)
+    rows = _load_completed_rows(runs_dir, seeds=seeds, model=model, date=date)
     paired = _per_config_sample_mean(rows)
     records = decompose(paired)
 
@@ -241,6 +273,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", default=str(exp.reports_dir / "contribution_decomposition.csv"),
                         help="输出 CSV（默认 outputs/reports/contribution_decomposition.csv）")
     parser.add_argument("--seeds", default=None, help="逗号分隔的种子过滤（默认全部）")
+    parser.add_argument("--model", default=None, help="基座名过滤，如 qwen-plus（主表口径必填）")
+    parser.add_argument("--date", default=None, help="run 日期前缀过滤，如 2026-11-27")
     return parser
 
 
@@ -261,10 +295,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.seeds
         else None
     )
-    summary = run_decomposition(runs_dir, output, seeds=seeds)
+    summary = run_decomposition(runs_dir, output, seeds=seeds, model=args.model, date=args.date)
+    scope = f" model={args.model}" if args.model else ""
+    scope += f" date={args.date}" if args.date else ""
     print(
         f"贡献分解完成：{summary['rows']} 条成功记录，"
-        f"配置 {summary['configs']} → {summary['output']}"
+        f"配置 {summary['configs']}，口径[{scope.strip()}] → {summary['output']}"
     )
     return 0
 
