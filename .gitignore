@@ -38,6 +38,8 @@ llm_test_gen/data/manual_tests/*
 # 忽略环境变量与密钥
 .env
 .env.*
+# 环境变量模板放行
+!llm_test_gen/.env.example
 
 # 忽略编译后的字节码
 *.pyc
