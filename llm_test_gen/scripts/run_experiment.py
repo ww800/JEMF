@@ -759,8 +759,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             print(
                 "[错误] LLM 通道不可用，未提交任何任务（断点未被污染）。\n"
                 f"       原因: {detail}\n"
-                f"       检查代理: curl -s http://127.0.0.1:8756/v1/models "
-                f"-H 'Authorization: Bearer workbuddy-local-proxy'",
+                f"       检查代理服务是否已启动（地址与凭据见 .env 配置），"
+                f"例如: curl -s $LLM_BASE_URL/v1/models -H \"Authorization: Bearer $LLM_API_KEY\"",
                 file=sys.stderr,
             )
             return 3

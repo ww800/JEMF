@@ -76,5 +76,7 @@ llm_test_gen/_restore_1128/
 
 # 本地准备/过程文档（冒烟与统计草稿，非仓库交付物）
 llm_test_gen/deploy/env_qwenplus_模板.md
+# 内部 AI 交接文档（开发过程状态，非论文交付物）
+llm_test_gen/HANDOFF.md
 # 旧版临时统计脚本（已被 stats_official.py 取代，避免两套口径混淆）
 llm_test_gen/scripts/stats_full_csv.py
