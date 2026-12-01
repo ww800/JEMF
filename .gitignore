@@ -82,3 +82,4 @@ llm_test_gen/deploy/env_qwenplus_模板.md
 llm_test_gen/HANDOFF.md
 # 旧版临时统计脚本（已被 stats_official.py 取代，避免两套口径混淆）
 llm_test_gen/scripts/stats_full_csv.py
+项目说明.md
