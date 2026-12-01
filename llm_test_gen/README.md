@@ -1,75 +1,19 @@
-# LLM Unit Test Generator
+# LLM Unit Test Generator（JEMF 核心实现）
 
 基于大模型反馈闭环的 Python 单元测试自动生成与评估工具：自动生成测试 → 执行验证 → 双通道反馈精化（执行反馈 / 变异反馈）→ 幻觉过滤 → 覆盖—变异—规模联合筛选。
 
-项目按《实验步骤_最终版》的 **67 步**流程推进，当前已完成 **步骤 1～59**（阶段一～五全部完成，阶段六 56～59 代码完成）：8 组基线 + 2 组消融（B9/B10）可在统一入口下运行，评测集已基于 6 个真实开源项目构建（120 主选 + 18 备用）。
+本目录是框架的完整实现与实验入口；**论文统计的聚合数据见 [results/](results/README.md)**，复现全流程见下方[论文数据复现](#论文数据复现审稿人向2026-11-28)一节。
 
 **论文数据已全部跑完（2026-11-28），共两个基座，无第三个模型**：
 
 - **`qwen-plus`**（阿里云百炼 OpenAI 兼容端点，关思考 `LLM_THINKING_BUDGET=0`）——三层全量（简单+中等+复杂）120 样本 × 10 配置（B1～B8 + B9/B10 消融，其中 B3/B4 不调 LLM）× 3 种子，**论文主表数据源**；
-- **`minimax-m3.1-flash`**（WorkBuddy 积分通道本地代理）——简单层 + 复杂层 × 3 种子，**跨基座稳健性验证**（无中等层）。
+- **`minimax-m3.1-flash`**——简单层 + 复杂层 × 3 种子，**跨基座稳健性验证**（无中等层）。
 
-早期 `qwen2.5-coder:3b` 仅用于链路自检，非论文数据。步骤 60（mutmut 交叉验证）暂缓。
+早期 `qwen2.5-coder:3b` 仅用于链路自检，非论文数据。
 
-**复现权威口径**：论文全部 p 值的唯一来源是 `scripts/stats_official.py` → `outputs/reports/significance_official.csv`（逐种子 `(sample_id, seed)` 配对、completed-only、含 HR、Wilcoxon + Cliff's δ + Holm-Bonferroni）；样本级取数一律走 `outputs/runs/<run_id>/samples/*.json`（不是 `records.jsonl`，那是轮次级；也不是汇总 CSV，多轮跑批下它可能只含最后一轮视图）。详见下方 [论文数据复现](#论文数据复现审稿人向2026-11-28)。旧的 `mid432_*` / `rerun_1121_*` 为历史中期检验，非论文主表口径，勿引。
+**复现权威口径**：论文全部 p 值的唯一来源是 `scripts/stats_official.py` → `outputs/reports/significance_official.csv`（逐种子 `(sample_id, seed)` 配对、completed-only、含 HR、Wilcoxon + Cliff's δ + Holm-Bonferroni）；样本级取数一律走 `outputs/runs/<run_id>/samples/*.json`（不是 `records.jsonl`，那是轮次级；也不是汇总 CSV，多轮跑批下它可能只含最后一轮视图）。详见下方 [论文数据复现](#论文数据复现审稿人向2026-11-28)。
 
-## 完成度总览
-
-| 阶段 | 步骤 | 状态 |
-|---|---|---|
-| 一　基础设施与最小闭环 | 1～8 | ✅ 完成 |
-| 二　核心能力模块 | 9～32 | ✅ 完成（解析 9-11 / Prompt 12-14 / 执行反馈 15-19 / 变异反馈 20-24 / 幻觉过滤 25-29 / 联合筛选 30-32） |
-| 三　流程整合与 8 组基线 | 33～42 | ✅ 完成（主流程状态机 + R1～R4 路由 + B1～B8 + 统一编排入口） |
-| 四　评测集构建 | 43～47 | ✅ 完成（项目初选 → 可行性验证 → 方法提取 → 分层抽样 120 → 真值标注草案） |
-| 五　全量实验与统计 | 48～54 | ✅ 完成（缺陷集 / 批量开关 / 汇总 / 检验 / 成本）；49 全量已跑完（qwen-plus 三层 3 种子 + minimax 两层 3 种子） |
-| 五　论文结果填充 | 55 | ✅ 完成（表 3～7 已按 qwen-plus 主表填充；正式统计见 `stats_official.py`） |
-| 六　消融与交叉验证 | 56～59 | ✅ 代码完成（B9/B10 消融 / 贡献分解 / α 敏感性）；60 暂缓，61 待数据 |
-| 七　成果输出与合规 | 62～67 | 🚧 待实现（论文初稿 / 英文稿 / 图 1 / 投稿信 / 自查清单已备，见仓库根） |
-
-> 步骤编号以 `e:\files\llm-test-generator\实验步骤_最终版.md` 为准，本文档统一使用该编号。
-
-## 核心能力
-
-| # | 能力 | 对应步骤 | 模块 |
-|---|---|---|---|
-| 1 | 后端一键切换（Ollama / MiniMax / 豆包等 OpenAI 兼容端点） | 1～2 | `config` + `llm_client` |
-| 2 | **LLM 磁盘响应缓存** + **按样本 Token 记账** | 4 | `llm_client` |
-| 3 | **实验记录、配置快照与断点续跑** | 8 | `core/recorder` + `models/record` |
-| 4 | 代码解析：签名 / 标识符 / 分支异常 / 圈复杂度与打标 | 9～11 | `code_parser` / `branch_extractor` / `complexity_calculator` |
-| 5 | 三套反馈模板 + 覆盖率补全模板 + 模板版本号 | 12～14 | `prompt_builder` / `feedback_builder` / `template_config` |
-| 6 | **7 类结构化错误码归一化与严重度分级** | 15 | `error_parser` |
-| 7 | 执行反馈生成（基础版 / 扩充版） | 16 | `executor` |
-| 8 | 行 / 分支覆盖率统计与未覆盖分支定位 | 17 | `executor.CoverageAnalyzer` |
-| 9 | **执行反馈闭环（B5）**：三重终止 + 最优回退 | 18～19 | `core/execution_loop` |
-| 10 | 自研 AST 变异引擎（5 类算子，替代 mutmut） | 20 | `mutator` |
-| 11 | 变异体注入执行、**抽样**、subprocess 超时、MS 计算 | 21～22 | `mutation_tester` |
-| 12 | 变异反馈生成（基础版 / 扩展版） | 23 | `mutation_feedback` |
-| 13 | **变异反馈闭环（B6）**：有效断言集过滤 + 双重终止 + 最优回退 | 24 | `core/mutation_loop` |
-| 14 | **幻觉过滤 H1～H4 + 六级规则**，H2 回流 | 25～29 | `hallucination_filter` |
-| 15 | **覆盖—变异—规模联合筛选（贪心）** | 30～32 | `selector` |
-| 16 | B5 / B6 命令行统一入口 | 19、24 | `scripts/run_baseline.py` |
-| 17 | **主流程状态机**（生成→过滤→验证→诊断→路由→精化→筛选） | 33、35 | `core/pipeline.py` |
-| 18 | **双通道启发式路由 R1～R4** | 34 | `core/router.py` |
-| 19 | **8 组基线 B1～B8**（同一 profile 表驱动） | 36～40 | `config/profiles.py` |
-| 20 | **统一实验编排入口**（批量 / 多种子 / 断点 / CSV） | 41 | `scripts/run_experiment.py` |
-| 21 | 阶段三离线验收（FakeLLM，5 方法 × 8 组） | 42 | `scripts/verify_phase3.py` |
-| 22 | **项目下载 / 校验 / 可行性验证**（sdist + sha256，备选替换） | 43～44 | `modules/project_registry.py` |
-| 23 | **公开方法批量提取与打标**（loc / cc / 等级 / 功能类型） | 45 | `modules/project_scanner.py` |
-| 24 | **分层抽样 + 失败余量**（30/50/20，项目配额，120 或 500 可切换） | 46 | `modules/dataset_builder.py` |
-| 25 | **真值标注草案 + 20% 分层复核** | 47 | `modules/ground_truth.py` |
-| 26 | 评测集构建统一入口（`--mode smoke/full`、`--target-size`、`--offline`） | 43～47 | `scripts/build_dataset.py` |
-| 27 | **规则化受控缺陷注入**（4 场景，与变异算子不同源） | 48 | `modules/defect_injector.py` |
-| 28 | **DR / Precision / F1 计算**（缺陷版本检出 + 原始版本误报） | 48 | `modules/defect_evaluator.py` |
-| 29 | 受控缺陷集构建入口（分层轮询 + 人工确认表） | 48 | `scripts/build_defect_set.py` |
-| 30 | **多维批量开关**（`--limit/--sample-ids/--complexity/--projects`）+ 运行 manifest | 49 | `scripts/run_experiment.py` |
-| 31 | **双口径汇总 + 失败归因 + 分组统计** | 50～52 | `scripts/aggregate_results.py` |
-| 32 | **Wilcoxon + Cliff's δ + Holm-Bonferroni**（B4 不进检验） | 53 | `scripts/statistical_tests.py` |
-| 33 | **成本分析**（TC / 每 1pp MS 的 token / 节约率 ρ） | 54 | `scripts/cost_analysis.py` |
-| 34 | **消融配置 B9（w/o HF）/ B10（w/o 筛选）**，派生自 B8 | 56～57 | `config/profiles.py` |
-| 35 | **贡献分解**（B8 相对 B7 的增益拆为 HF/筛选/调度三块） | 58 | `scripts/contribution_decomp.py` |
-| 36 | **α 参数敏感性扫描** + 调度规则敏感性（monkeypatch 扩展点） | 59 | `scripts/run_sensitivity.py` |
-
-## 项目结构（五层架构）
+## 项目结构
 
 > ✅ = 已实现　🚧 = 预留
 
@@ -202,7 +146,7 @@ LLM_TIMEOUT=600
 LLM_CALL_DEADLINE=300
 LLM_ENABLE_RESPONSE_CACHE=false
 
-# ---- 跨基座验证：MiniMax-M3.1-Flash（WorkBuddy 积分通道本地代理，历史口径）----
+# ---- 跨基座验证：MiniMax-M3.1-Flash（本地 OpenAI 兼容代理，历史口径）----
 # 需先启动代理：cd wb_llm_proxy && node proxy.js
 # LLM_BASE_URL=http://127.0.0.1:8756/v1
 # LLM_API_KEY=<本地代理 key>
@@ -288,7 +232,7 @@ python -m scripts.run_experiment --config B1 --samples samples.csv --dry-run
 - `run_id` 追加模型标识（如 `2026-11-27_B8_42_qwen-plus`），汇总 CSV 增加 `model` 列；换基座后不会因同名 run 被断点续跑误判为「已完成」
 - **`run_id` 首段默认是当天日期，跨零点重跑会新建目录、断点失效**。跑跨天/多轮长任务时建议设固定批次名：`export JEMF_RUN_BATCH=qwenplus_full`（或用 `deploy/run_batch.sh` 的 `BATCH=qwenplus_full`），run_id 首段变为该批次名（如 `qwenplus_full_B8_42_qwen-plus`），整批实验始终落在同一目录。不设置则完全保持旧行为（当天日期）。优先级：显式 `batch_name` 参数 > 环境变量 > 显式 `date` > 当天日期
 
-### 单方法全链路冒烟（步骤 1～47）
+### 单方法全链路冒烟
 
 用于验证「生成 → 执行 → 覆盖 → 变异 → 反馈 → 路由 → 筛选 → 记录」整条编排链路，**不产出论文数据**（单方法无法做统计检验，Wilcoxon 双侧至少需 n≥6）。
 
@@ -306,34 +250,7 @@ python -m scripts.run_experiment --config all \
   --method group_over --seed 42 --force
 ```
 
-历史冒烟结果（`outputs/reports/experiment_summary_20261107_164633.csv`，当时使用本地模型 `qwen2.5-coder:3b`，非论文数据；论文数据由当前主模型 MiniMax-M3.1-Flash 产出）：
-
-| 组 | 状态 | SC | BC | ER | MS | HR | TC | 轮次 |
-|---|---|---|---|---|---|---|---|---|
-| B1 Zero-shot | completed | 0.5385 | 0.3333 | 1.0000 | 1.0000 | 0.7500 | 1404 | 1 |
-| B2 CoT | completed | 0.5385 | 0.3333 | 1.0000 | 0.0000 | 0.8333 | 1882 | 1 |
-| B3 Pynguin | skipped | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| B4 人工测试 | skipped | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| B5 执行反馈 | completed | 0.5385 | 0.3333 | 1.0000 | 1.0000 | 0.7500 | 11486 | 3 |
-| B6 变异反馈 | completed | 0.5385 | 0.3333 | 1.0000 | 1.0000 | 0.7500 | 1404 | 1 |
-| B7 MuTAP 式 | completed | 0.5385 | 0.3333 | 1.0000 | 1.0000 | 0.7500 | 1404 | 1 |
-| B8 本文方法 | completed | 0.5385 | 0.3333 | 1.0000 | 1.0000 | 0.0000 | 10974 | 4 |
-
-说明：
-
-- B3 未安装 Pynguin、B4 缺少 `data/manual_tests/` 时按 `skipped` 落盘，不中断编排（正式实验前需补齐这两组数据）
-- B8 幻觉率 0 且变异得分 1.0，说明联合筛选确实筛掉了未通过验证的候选；B2 的 MS=0 属小模型生成质量问题，非链路故障
-- 冒烟数据仅用于链路自检，结论性比较需等阶段五的 120 方法 × 3 种子
-
-#### 冒烟阶段修复的三处链路缺陷
-
-| 问题 | 现象 | 修复 |
-|---|---|---|
-| 被测代码缺少模块上下文 | 拼接执行时 `@recurse(sql.Over)` 触发 `NameError: recurse`，全部用例收集失败 | `extract_method_source` 补入模块级 `import`、顶层包 `import` 与项目根 `sys.path` 引导 |
-| 测试模块拿不到被测模块全局符号 | 生成用例引用 `sqlparse` / `T` 时报 `NameError` | `CoverageAnalyzer._prepare_test_code` 在具名导入后追加 `from target import *` |
-| 本地小模型超时 | 3B 模型单次生成常超过 60s，重试 3 次后判失败 | `LLM_TIMEOUT` 默认值 60 → 300 秒（仍可用环境变量覆盖） |
-
-另：`valid_line_numbers` 已剔除补入的模块级 `import` 行，避免 SC 分母被稀释。
+说明：B3 未安装 Pynguin、B4 缺少 `data/manual_tests/` 时按 `skipped` 落盘，不中断编排（正式实验前需补齐这两组数据）。
 
 ### 运行 B5 / B6 单独入口
 
@@ -347,7 +264,7 @@ python -m scripts.run_baseline --config B6 --target-file path/to/module.py --met
 - 不传 `--test-file` 时需要真实 LLM API；传入则可离线复跑已有测试
 - 结果通过 `Recorder` 落盘，支持断点续跑
 
-### 构建评测集（步骤 43～47）
+### 构建评测集
 
 一条命令完成"项目初选 → 可行性验证 → 方法提取 → 分层抽样 → 真值标注草案"，全过程**不调用模型、不消耗 Token**：
 
@@ -390,7 +307,7 @@ python -m scripts.build_dataset --mode full --offline         # 离线，只用�
 
 > 项目来源说明：GitHub 在当前网络不可达，改用 **PyPI sdist（清华镜像）+ 固定版本 + sha256** 作为可复现锚点，清单中标注 `source=pypi_sdist`；论文复现说明需如实写明。
 
-### 受控缺陷集（步骤 48）
+### 受控缺陷集
 
 ```bash
 cd llm_test_gen
@@ -404,7 +321,7 @@ python -m scripts.build_defect_set --size 25        # 从 120 主选分层抽 25
 - 产物在 `outputs/defects/`：`<sample_id>_defect.py` 缺陷版本、`defects_manifest.json`（含 unified diff）、`review_checklist.csv`（人工确认表，`confirmed` 列待填）
 - DR/F1 口径：缺陷版本上测试失败 = 检出；原始版本上失败 = 误报；DR = 检出 / 注入总数，F1 由 DR 与 Precision 计算（`modules/defect_evaluator.py`）
 
-### 批量运行与多维开关（步骤 49）
+### 批量运行与多维开关
 
 ```bash
 # 全量：120 主选 × 8 组 × 3 种子
@@ -422,7 +339,7 @@ python -m scripts.run_experiment --config B8 --include-backup   # 含 18 个备�
 - **`--output-csv` 是累积合并写**（2026-11-28 修复）：`run_batch.sh` 多轮循环每轮复用同一个 CSV，脚本按样本主键 `(config, seed, sample_id)` 读回旧行 + 合并本轮结果再写回，主键相同的新行覆盖旧行。因此**跑完的 CSV 含全部轮次**，不会再出现"只剩最后一轮视图"的残缺文件（旧版每轮 `open("w")` 覆盖，曾导致全量 CSV 只剩 B9/B10）
 - 跨天/多轮长任务配合 `BATCH=<固定批次名> bash deploy/run_batch.sh` 固定 run 目录，避免断点失效（见上一条 run_id 说明）
 
-### 统计与成本分析（步骤 50～54）
+### 统计与成本分析
 
 ```bash
 python -m scripts.aggregate_results                 # summary_all / summary_success / failure_attribution / group_by_loc / group_by_cc
@@ -434,7 +351,7 @@ python -m scripts.cost_analysis                     # cost_analysis.csv（TC / �
 - 统计检验：配对单位 = 同一 sample_id 的 3 种子均值；Wilcoxon 双侧 + Cliff's δ + Holm-Bonferroni 校正；B4 人工上界自动排除；方差为 0 或样本不足时如实记录 skipped
 - 分组边界：cc ≤5 / 5-10 / >10；loc ≤10 / ≤25 / >25（`EXP_LOC_*` 可覆盖）
 
-### 消融、贡献分解与敏感性（步骤 56～59）
+### 消融、贡献分解与敏感性
 
 ```bash
 # 消融：B9（关幻觉过滤）/ B10（关联合筛选），与 B8 同口径跑
@@ -479,7 +396,7 @@ EXP_* 开关（`config/experiment.py`，`.env` 可覆盖）：
 | 基座 | 端点 | 层 | 配置 | 种子 | 角色 |
 |---|---|---|---|---|---|
 | `qwen-plus` | 阿里云百炼 compatible-mode，关思考 | 简单 + 中等 + 复杂 | B1～B8 + B9/B10（B3/B4 不调 LLM） | 42, 2024, 2025 | **论文主表**（表 3～7、全部 p 值） |
-| `minimax-m3.1-flash` | WorkBuddy 积分通道本地代理 | 简单 + 复杂（无中等层） | 同上 | 42, 2024, 2025 | 跨基座稳健性验证（HR 主柱降幅 59% vs 60%） |
+| `minimax-m3.1-flash` | 本地 OpenAI 兼容代理 | 简单 + 复杂（无中等层） | 同上 | 42, 2024, 2025 | 跨基座稳健性验证（HR 主柱降幅 59% vs 60%） |
 
 - run 目录：`outputs/runs/<run_id>/`，模型靠目录名后缀 `_qwen-plus` / `_minimax-m3.1-flash` + 日期区分。
 - **样本级权威数据 = `outputs/runs/<run_id>/samples/*.json`**（每个 run 目录 120 个样本级 JSON，含 `final_metrics` 与 `sample.complexity_level`）。
@@ -529,16 +446,9 @@ python scripts/stats_official.py
 
 口径（已固定，勿改）：逐种子 `(sample_id, seed)` 配对、仅 `status=completed`、指标含 SC/BC/ER/MS/HR/TC、Wilcoxon 符号秩双侧（正态近似 + tie 校正）+ Cliff's δ + Holm-Bonferroni（α=0.05）。校验用 `scipy.stats.wilcoxon` 交叉核对，HR 主柱 7 组 p 值一致。详见仓库根的 `统计核对报告_1128.md`。
 
-### 6. 论文产物索引（仓库根，不进代码目录）
+### 6. 论文聚合数据
 
-| 文件 | 用途 |
-|---|---|
-| `融合执行反馈与变异反馈的大模型单元测试生成方法_论文初稿.md` | 中文原稿（存档，未改动） |
-| `论文_二区投稿稿.md` | 中文投稿工作稿（表 1～7、图 1、参考文献 21 条） |
-| `JEMF_paper_SCI.md` | 英文投稿稿（英文学术重构） |
-| `JEMF_framework_fig1.svg` | 图 1 矢量源 |
-| `统计核对报告_1128.md` | 统计口径与结果可复核记录 |
-| `投稿前自查清单.md` / `投稿信_CoverLetter模板.md` | 投稿素材 |
+论文表格与统计所依据的聚合数据（正式统计、成本效率、贡献分解、mutmut 交叉验证、α 敏感性回放、HR 过滤器回放、跨基座逐样本数据）见 [results/README.md](results/README.md)。
 
 ## 配置说明
 
@@ -569,7 +479,7 @@ python scripts/stats_official.py
 | `ITER_MUTATION_CONSECUTIVE_NO_IMPROVE_LIMIT` | `1` | 变异通道连续无提升终止轮次 |
 | `ITER_RANDOM_SEEDS` | `42,2024,2025` | 重复实验固定种子列表 |
 
-### 幻觉过滤（步骤 25～29）
+### 幻觉过滤
 
 | `.env` 键 | 默认值 | 说明 |
 |---|---|---|
@@ -581,7 +491,7 @@ python scripts/stats_official.py
 | `FILTER_REDUNDANCY_THRESHOLD` | `0.8` | 规则3 冗余判定阈值 |
 | `FILTER_ASSERTION_VALIDITY_CHECK` | `true` | 规则2 断言有效性检查开关 |
 
-### 联合筛选（步骤 30～32）
+### 联合筛选
 
 | `.env` 键 | 默认值 | 说明 |
 |---|---|---|
@@ -882,10 +792,3 @@ evaluator = MetricEvaluator()      # 八组共用同一指标计算
 16. Holm 校正只对成功检验的子集进行（skipped 不计入 m），小样本演示数据中校正后 p 值偏大属正常数学行为。
 17. 步骤 60（mutmut 交叉验证）暂缓：需 WSL2 + mutmut 环境，当前不实现；若后续补做，算子等价性结论需在威胁小节如实说明。
 18. 贡献分解的 `routing_contrib` 为残差项，存在 HF 与筛选的交互效应时不完全等于"纯调度贡献"，论文需注明是加减分解的近似归因。
-
-## 后续阶段规划
-
-- ~~步骤 49：全量批量运行~~ ✅ 已完成（qwen-plus 三层 + minimax 两层，各 3 种子）
-- ~~步骤 55：论文结果章节填充~~ ✅ 已完成（表 3～7 已填，正式统计见 `stats_official.py`）
-- ~~步骤 61：多基座稳定性~~ ✅ 已完成两基座（qwen-plus + minimax，HR 主柱降幅 59% vs 60% 一致）；第三个基座仅作为审稿返修时的可选补充，当前不跑
-- 步骤 62～67：Demo、图表、开源仓库、论文整合与投稿自查（论文初稿 / 英文稿 / 图 1 / 投稿信 / 自查清单已备于仓库根，剩余仅基金 / 作者 / 仓库地址等需作者本人填写的素材）
