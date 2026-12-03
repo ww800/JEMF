@@ -2,16 +2,16 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-JEMF is a feedback-driven framework that generates Python unit tests with large language models (LLMs), and jointly schedules **execution feedback** (make broken tests run) and **mutation feedback** (make passing tests kill more mutants) under a unified router. It also **formally defines and filters hallucinated tests** (non-existent symbols, tautological assertions, redundant cases, unreachable tests) and applies a **coverage–mutation–size joint selection** over the final test suite.
+JEMF is a framework for generating Python unit tests with large language models (LLMs). Its central contribution is the **formal definition, identification, and filtering of hallucinated tests** (non-existent symbols, tautological assertions, redundant cases, unreachable tests), which cuts the hallucinated-test ratio by more than half. Generation quality is further driven by **dual-channel feedback scheduling** — a unified router jointly schedules **execution feedback** (make broken tests run) and **mutation feedback** (make passing tests kill more mutants) — and by a **coverage–mutation–size joint selection** over the final test suite.
 
-This repository is the artifact for the manuscript *"融合执行反馈与变异反馈的大模型单元测试生成方法（JEMF）"* (under review). It contains the full implementation, the benchmark-construction pipeline, all experiment entry points, and the aggregated result files backing every statistic reported in the paper.
+This repository is the artifact for the manuscript *"大模型单元测试生成的幻觉识别与过滤方法"* (under review). The implemented system is named **JEMF** (Joint Execution and Mutation Feedback), reflecting its dual-feedback scheduling mechanism; the paper's central contribution is the formal definition, identification, and filtering of hallucinated tests. The repository contains the full implementation, the benchmark-construction pipeline, all experiment entry points, and the aggregated result files backing every statistic reported in the paper.
 
 ## The three designs in one minute
 
 | Design | What it does | Where |
 |---|---|---|
-| Dual-channel feedback scheduling | A priority-based router (rules R1–R4) directs each refinement round to either the execution-feedback or mutation-feedback channel; hard errors take precedence | `llm_test_gen/core/router.py`, `core/pipeline.py` |
 | Hallucinated-test filtering | Four hallucination categories formalized in Definition 1; three of them refined into six decidable filtering rules, method unreachability covered by a call-reachability check | `llm_test_gen/modules/hallucination_filter.py` |
+| Dual-channel feedback scheduling | A priority-based router (rules R1–R4) directs each refinement round to either the execution-feedback or mutation-feedback channel; hard errors take precedence | `llm_test_gen/core/router.py`, `core/pipeline.py` |
 | Joint test-suite selection | Greedy solver maximizing `α·coverage + (1−α)·mutation-kill − β·size` under a token budget | `llm_test_gen/modules/selector.py` |
 
 ## Results at a glance (see the paper for full statistics)
