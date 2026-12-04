@@ -253,7 +253,7 @@ def iter_states(runs_root, projects, args):
             print(f"[读取] {config} seed={seed}: {processed}/{len(state_files)} 样本可用")
 
 
-def run_validate(args, runs_root, projects) -> None:
+def run_validate(args, runs_root, projects, out_path: Path) -> None:
     evaluator = MetricEvaluator()
     rows: list[dict] = []
     for (config, seed, state, payload, s, target_code, context, filt, best_code, sample_id) in iter_states(
@@ -293,12 +293,18 @@ def run_validate(args, runs_root, projects) -> None:
     print("\n" + "=" * 68)
     print(f"口径校准（不过滤，离线重算 vs 官方 final_metrics）：{matched}/{len(rows)} 样本全部对齐")
     print("=" * 68)
+    # 打印绝对值，证明"差为0"是两边真的相等，而不是两边都是0
     for k in METRIC_KEYS:
+        off = [float(r[f"official_{k}"]) for r in rows if r.get(f"official_{k}") is not None]
+        rec = [r[f"recomputed_{k}"] for r in rows if f"recomputed_{k}" is not None]
         diffs = [r[f"diff_{k}"] for r in rows if f"diff_{k}" in r]
-        if diffs:
-            print(f"  {k}: 最大差 {max(diffs):.4f}  平均差 {statistics.mean(diffs):.4f}")
+        if off and rec:
+            print(f"  {k}: 官方均值={statistics.mean(off):.4f}  重算均值={statistics.mean(rec):.4f}  "
+                  f"最大差={max(diffs) if diffs else 0:.4f}")
     if matched < len(rows):
         print("  [注意] 存在未对齐样本，见 CSV 逐行 diff_* 列；未对齐前不要跑全量 replay。")
+    # 落盘逐行明细：官方值/重算值/差值三列并列，可人工抽查任一行
+    write_csv(rows, out_path)
 
 
 def run_replay(args, runs_root, projects, out_path: Path) -> None:
@@ -384,7 +390,7 @@ def main() -> int:
         print(f"[错误] runs 或 projects 路径不存在: runs={runs_root} projects={projects}")
         return 1
     if args.mode in ("validate", "full"):
-        run_validate(args, runs_root, projects)
+        run_validate(args, runs_root, projects, vo)
     if args.mode in ("replay", "full"):
         run_replay(args, runs_root, projects, ro)
     return 0
